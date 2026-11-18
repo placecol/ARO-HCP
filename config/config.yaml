@@ -27,6 +27,12 @@ defaults:
   environmentName: "{{ .ctx.environment }}"
   region: "{{ .ctx.region }}"
   regionRG: "{{ .ctx.region }}-shared-resources"
+  # Dedicated regional resource group for alert processing rules rendered by
+  # the fleet controller-manager's alert suppression controller. Keeping
+  # these resources out of the shared regional resource group limits the
+  # blast radius of the controller's Monitoring Contributor grant and keeps
+  # the rendered rule set enumerable on its own.
+  aprRG: "{{ .ctx.region }}-apr"
   cloud: "{{ .ev2.cloudName }}"
   azureRegionAvailabilityZoneCount: {{ .ev2.availabilityZoneLiveCount }}
   keyVaultDNSSuffix: "{{ .ev2.keyVault.domainNameSuffix }}"
@@ -1370,6 +1376,7 @@ clouds:
           enabled: true
           environmentName: "dev"
       regionRG: hcp-underlay-{{ .ctx.environment }}-{{ .ctx.regionShort }}
+      aprRG: hcp-underlay-{{ .ctx.environment }}-{{ .ctx.regionShort }}-apr
       global:
         rg: global
         subscription:
@@ -1631,6 +1638,7 @@ clouds:
         # this is the integrated DEV environment
         defaults:
           regionRG: hcp-underlay-{{ .ctx.environment }}-{{ .ctx.region }}
+          aprRG: hcp-underlay-{{ .ctx.environment }}-{{ .ctx.region }}-apr
           mgmt:
             aks:
               systemAgentPool:

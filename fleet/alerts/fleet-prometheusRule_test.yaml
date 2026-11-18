@@ -84,3 +84,135 @@ tests:
   - eval_time: 6m
     alertname: FleetControllerPanic
     exp_alerts: []
+# Test: AlertSuppressionControllerNotReconciling fires when no reconcile happens
+- interval: 1m
+  input_series:
+  - series: 'workqueue_adds_total{name="AlertSuppressionController", namespace="fleet"}'
+    values: "10+0x25" # adds stop: counter flatlines
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AlertSuppressionControllerNotReconciling
+    exp_alerts:
+    - exp_labels:
+        component: fleet
+        severity: warning
+      exp_annotations:
+        description: 'The alert suppression controller has not reconciled for 15 minutes; suppressions are neither applied nor cleared.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression controller is not reconciling'
+# Test: AlertSuppressionControllerNotReconciling does not fire while reconciling
+- interval: 1m
+  input_series:
+  - series: 'workqueue_adds_total{name="AlertSuppressionController", namespace="fleet"}'
+    values: "0+1x25" # one add per minute (poll tick)
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AlertSuppressionControllerNotReconciling
+    exp_alerts: []
+# Test: AlertSuppressionReconcileErrors fires when error ratio > 50%
+- interval: 1m
+  input_series:
+  - series: 'alertsuppression_reconcile_total{task="render", result="error"}'
+    values: "0+8x25" # 8 errors per minute
+  - series: 'alertsuppression_reconcile_total{task="render", result="success"}'
+    values: "0+2x25" # 2 successes per minute -> ratio 80%
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AlertSuppressionReconcileErrors
+    exp_alerts:
+    - exp_labels:
+        component: fleet
+        severity: warning
+        task: render
+      exp_annotations:
+        description: 'The alert suppression controller render task is failing more than half of its reconciles; desired suppression state is drifting from actual state.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression render reconcile error rate is high'
+# Test: AlertSuppressionReconcileErrors does not fire when error ratio is low
+- interval: 1m
+  input_series:
+  - series: 'alertsuppression_reconcile_total{task="render", result="error"}'
+    values: "0+1x25"
+  - series: 'alertsuppression_reconcile_total{task="render", result="success"}'
+    values: "0+9x25" # ratio 10%
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AlertSuppressionReconcileErrors
+    exp_alerts: []
+# Test: AlertSuppressionRuleStuckPastWindow fires when rules cannot be deleted
+- interval: 1m
+  input_series:
+  - series: 'alertsuppression_stuck_rules{mechanism="apr", subscription="00000000-0000-0000-0000-000000000000"}'
+    values: "2x25" # two rules stuck for the whole window
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AlertSuppressionRuleStuckPastWindow
+    exp_alerts:
+    - exp_labels:
+        component: fleet
+        severity: critical
+        subscription: "00000000-0000-0000-0000-000000000000"
+      exp_annotations:
+        description: 'Rendered alert processing rules in subscription 00000000-0000-0000-0000-000000000000 persist past their suppression window or after their suppression was cleared; a stuck rule can silently mask real alerts.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression rules stuck past their window in subscription 00000000-0000-0000-0000-000000000000'
+# Test: AlertSuppressionRuleStuckPastWindow does not fire when nothing is stuck
+- interval: 1m
+  input_series:
+  - series: 'alertsuppression_stuck_rules{mechanism="apr", subscription="00000000-0000-0000-0000-000000000000"}'
+    values: "0x25"
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AlertSuppressionRuleStuckPastWindow
+    exp_alerts: []
+# Test: AlertSuppressionKustoCompensationFailing fires on failures
+- interval: 1m
+  input_series:
+  - series: 'alertsuppression_compensation_failures_total{scope="hcps"}'
+    values: "0+1x25" # one failure per minute
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AlertSuppressionKustoCompensationFailing
+    exp_alerts:
+    - exp_labels:
+        component: fleet
+        scope: hcps
+        severity: warning
+      exp_annotations:
+        description: 'The alert suppression controller could not keep hcps suppressed alerts flowing to kusto; suppressed alert reporting is impacted.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression kusto compensation is failing for scope hcps'
+# Test: AlertSuppressionRuleCountNearCap fires above 80% of the cap
+- interval: 1m
+  input_series:
+  - series: 'alertsuppression_actual_rules{mechanism="apr", subscription="00000000-0000-0000-0000-000000000000"}'
+    values: "850x20"
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: AlertSuppressionRuleCountNearCap
+    exp_alerts:
+    - exp_labels:
+        component: fleet
+        severity: warning
+        subscription: "00000000-0000-0000-0000-000000000000"
+      exp_annotations:
+        description: 'Rendered alert processing rules in subscription 00000000-0000-0000-0000-000000000000 are near the 1000-per-subscription cap; new suppressions will begin to fail.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression rule count near the cap in subscription 00000000-0000-0000-0000-000000000000'
+# Test: AlertSuppressionApiThrottled fires on throttled requests
+- interval: 1m
+  input_series:
+  - series: 'alertsuppression_api_requests_total{api="alertprocessingrules", operation="create", result="throttled"}'
+    values: "0+5x25" # five throttles per minute
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: AlertSuppressionApiThrottled
+    exp_alerts:
+    - exp_labels:
+        api: alertprocessingrules
+        component: fleet
+        severity: warning
+      exp_annotations:
+        description: 'The alert suppression controller is being throttled by the alertprocessingrules API; reconcile is falling behind Azure rate limits.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression controller requests to the alertprocessingrules API are throttled'

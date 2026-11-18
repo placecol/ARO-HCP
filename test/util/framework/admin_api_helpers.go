@@ -776,3 +776,121 @@ func deleteAlertProcessingRuleWithClient(ctx context.Context, httpClient *http.C
 	)
 	return err
 }
+
+// AlertSuppressionRuleRequest is the test API for alert suppression rule
+// operations. Unwanted dependencies are avoided by duplicating this contract.
+// The scope and alert rule name arrive as route segments, not body fields.
+type AlertSuppressionRuleRequest struct {
+	Filters []string `json:"filters,omitempty"`
+	Jira    string   `json:"jira"`
+	Reason  string   `json:"reason"`
+	Start   string   `json:"start"`
+	End     string   `json:"end"`
+}
+
+// AlertSuppressionRuleSummary is the response from the alert suppression
+// rules API. Unwanted dependencies are avoided by duplicating this contract.
+type AlertSuppressionRuleSummary struct {
+	Scope         string   `json:"scope"`
+	AlertRuleName string   `json:"alertRuleName"`
+	Filters       []string `json:"filters,omitempty"`
+	Jira          string   `json:"jira"`
+	Reason        string   `json:"reason"`
+	Start         string   `json:"start"`
+	End           string   `json:"end"`
+}
+
+// AlertSuppressionRuleListResponse is the response from the list alert
+// suppression rules API.
+type AlertSuppressionRuleListResponse struct {
+	Value []AlertSuppressionRuleSummary `json:"value"`
+}
+
+// PutAlertSuppressionRule creates or replaces an alert suppression rule via
+// the admin API. scope identifies the Azure Monitor Workspace; alertRuleName
+// is the fully qualified alert rule name, which may contain any number of
+// "/" separators (for example "<rule group>/<alert name>").
+func (tc *perItOrDescribeTestContext) PutAlertSuppressionRule(ctx context.Context, scope, alertRuleName string, req AlertSuppressionRuleRequest, expectedStatus int) (AlertSuppressionRuleSummary, error) {
+	httpClient, adminAPIAddr, err := tc.NewAdminAPIHTTPClient(ctx)
+	if err != nil {
+		return AlertSuppressionRuleSummary{}, err
+	}
+	return putAlertSuppressionRuleWithClient(ctx, httpClient, adminAPIAddr, scope, alertRuleName, req, expectedStatus)
+}
+
+// GetAlertSuppressionRule retrieves an alert suppression rule via the admin API.
+func (tc *perItOrDescribeTestContext) GetAlertSuppressionRule(ctx context.Context, scope, alertRuleName string, expectedStatus int) (AlertSuppressionRuleSummary, error) {
+	httpClient, adminAPIAddr, err := tc.NewAdminAPIHTTPClient(ctx)
+	if err != nil {
+		return AlertSuppressionRuleSummary{}, err
+	}
+	return getAlertSuppressionRuleWithClient(ctx, httpClient, adminAPIAddr, scope, alertRuleName, expectedStatus)
+}
+
+// ListAlertSuppressionRules lists alert suppression rules via the admin API.
+func (tc *perItOrDescribeTestContext) ListAlertSuppressionRules(ctx context.Context, expectedStatus int) (AlertSuppressionRuleListResponse, error) {
+	httpClient, adminAPIAddr, err := tc.NewAdminAPIHTTPClient(ctx)
+	if err != nil {
+		return AlertSuppressionRuleListResponse{}, err
+	}
+	return listAlertSuppressionRulesWithClient(ctx, httpClient, adminAPIAddr, expectedStatus)
+}
+
+// DeleteAlertSuppressionRule deletes an alert suppression rule via the admin API.
+func (tc *perItOrDescribeTestContext) DeleteAlertSuppressionRule(ctx context.Context, scope, alertRuleName string, expectedStatus int) error {
+	httpClient, adminAPIAddr, err := tc.NewAdminAPIHTTPClient(ctx)
+	if err != nil {
+		return err
+	}
+	return deleteAlertSuppressionRuleWithClient(ctx, httpClient, adminAPIAddr, scope, alertRuleName, expectedStatus)
+}
+
+func putAlertSuppressionRuleWithClient(ctx context.Context, httpClient *http.Client, adminAPIAddr, scope, alertRuleName string, req AlertSuppressionRuleRequest, expectedStatus int) (AlertSuppressionRuleSummary, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return AlertSuppressionRuleSummary{}, err
+	}
+
+	return DoAdminAPIRequest[AlertSuppressionRuleSummary](
+		ctx,
+		httpClient,
+		http.MethodPut,
+		fmt.Sprintf("%s/admin/v1/alertsuppressionrules/%s/%s", adminAPIAddr, scope, alertRuleName),
+		expectedStatus,
+		bytes.NewBuffer(body),
+	)
+}
+
+func getAlertSuppressionRuleWithClient(ctx context.Context, httpClient *http.Client, adminAPIAddr, scope, alertRuleName string, expectedStatus int) (AlertSuppressionRuleSummary, error) {
+	return DoAdminAPIRequest[AlertSuppressionRuleSummary](
+		ctx,
+		httpClient,
+		http.MethodGet,
+		fmt.Sprintf("%s/admin/v1/alertsuppressionrules/%s/%s", adminAPIAddr, scope, alertRuleName),
+		expectedStatus,
+		nil,
+	)
+}
+
+func listAlertSuppressionRulesWithClient(ctx context.Context, httpClient *http.Client, adminAPIAddr string, expectedStatus int) (AlertSuppressionRuleListResponse, error) {
+	return DoAdminAPIRequest[AlertSuppressionRuleListResponse](
+		ctx,
+		httpClient,
+		http.MethodGet,
+		fmt.Sprintf("%s/admin/v1/alertsuppressionrules", adminAPIAddr),
+		expectedStatus,
+		nil,
+	)
+}
+
+func deleteAlertSuppressionRuleWithClient(ctx context.Context, httpClient *http.Client, adminAPIAddr, scope, alertRuleName string, expectedStatus int) error {
+	_, err := DoAdminAPIRequest[any](
+		ctx,
+		httpClient,
+		http.MethodDelete,
+		fmt.Sprintf("%s/admin/v1/alertsuppressionrules/%s/%s", adminAPIAddr, scope, alertRuleName),
+		expectedStatus,
+		nil,
+	)
+	return err
+}

@@ -1669,6 +1669,108 @@
         unsupported: ""
 - source: dev-infrastructure/modules/metrics/rules/generatedDevServicesPrometheusAlertingRules.bicep
   group: fleet
+  alert: AlertSuppressionApiThrottled
+  occurrence: 1
+  input: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+  plan:
+    expression: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+    conditions:
+      - expression: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+        path: root
+        queries:
+          - expression: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m]))
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 0
+        unsupported: ""
+- source: dev-infrastructure/modules/metrics/rules/generatedDevServicesPrometheusAlertingRules.bicep
+  group: fleet
+  alert: AlertSuppressionControllerNotReconciling
+  occurrence: 1
+  input: sum by (cluster, region) (increase(workqueue_adds_total{name="AlertSuppressionController",namespace="fleet"}[15m])) == 0
+  plan:
+    expression: sum by (cluster, region) (increase(workqueue_adds_total{name="AlertSuppressionController",namespace="fleet"}[15m])) == 0
+    conditions:
+      - expression: sum by (cluster, region) (increase(workqueue_adds_total{name="AlertSuppressionController",namespace="fleet"}[15m])) == 0
+        path: root
+        queries:
+          - expression: sum by (cluster, region) (increase(workqueue_adds_total{name="AlertSuppressionController",namespace="fleet"}[15m]))
+            role: signal
+        thresholds:
+          - operator: ==
+            value: 0
+        unsupported: ""
+- source: dev-infrastructure/modules/metrics/rules/generatedDevServicesPrometheusAlertingRules.bicep
+  group: fleet
+  alert: AlertSuppressionKustoCompensationFailing
+  occurrence: 1
+  input: sum by (scope, cluster, region) (increase(alertsuppression_compensation_failures_total[15m])) > 0
+  plan:
+    expression: sum by (scope, cluster, region) (increase(alertsuppression_compensation_failures_total[15m])) > 0
+    conditions:
+      - expression: sum by (scope, cluster, region) (increase(alertsuppression_compensation_failures_total[15m])) > 0
+        path: root
+        queries:
+          - expression: sum by (scope, cluster, region) (increase(alertsuppression_compensation_failures_total[15m]))
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 0
+        unsupported: ""
+- source: dev-infrastructure/modules/metrics/rules/generatedDevServicesPrometheusAlertingRules.bicep
+  group: fleet
+  alert: AlertSuppressionReconcileErrors
+  occurrence: 1
+  input: sum by (task, cluster, region) (rate(alertsuppression_reconcile_total{result="error"}[15m])) / sum by (task, cluster, region) (rate(alertsuppression_reconcile_total[15m])) > 0.5
+  plan:
+    expression: sum by (task, cluster, region) (rate(alertsuppression_reconcile_total{result="error"}[15m])) / sum by (task, cluster, region) (rate(alertsuppression_reconcile_total[15m])) > 0.5
+    conditions:
+      - expression: sum by (task, cluster, region) (rate(alertsuppression_reconcile_total{result="error"}[15m])) / sum by (task, cluster, region) (rate(alertsuppression_reconcile_total[15m])) > 0.5
+        path: root
+        queries:
+          - expression: sum by (task, cluster, region) (rate(alertsuppression_reconcile_total{result="error"}[15m])) / sum by (task, cluster, region) (rate(alertsuppression_reconcile_total[15m]))
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 0.5
+        unsupported: ""
+- source: dev-infrastructure/modules/metrics/rules/generatedDevServicesPrometheusAlertingRules.bicep
+  group: fleet
+  alert: AlertSuppressionRuleCountNearCap
+  occurrence: 1
+  input: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+  plan:
+    expression: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+    conditions:
+      - expression: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+        path: root
+        queries:
+          - expression: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"})
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 800
+        unsupported: ""
+- source: dev-infrastructure/modules/metrics/rules/generatedDevServicesPrometheusAlertingRules.bicep
+  group: fleet
+  alert: AlertSuppressionRuleStuckPastWindow
+  occurrence: 1
+  input: max by (subscription, cluster, region) (alertsuppression_stuck_rules{mechanism="apr"}) > 0
+  plan:
+    expression: max by (subscription, cluster, region) (alertsuppression_stuck_rules{mechanism="apr"}) > 0
+    conditions:
+      - expression: max by (subscription, cluster, region) (alertsuppression_stuck_rules{mechanism="apr"}) > 0
+        path: root
+        queries:
+          - expression: max by (subscription, cluster, region) (alertsuppression_stuck_rules{mechanism="apr"})
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 0
+        unsupported: ""
+- source: dev-infrastructure/modules/metrics/rules/generatedDevServicesPrometheusAlertingRules.bicep
+  group: fleet
   alert: FleetControllerPanic
   occurrence: 1
   input: sum by (controller, cluster, region) (increase(panic_total{namespace="fleet"}[5m])) > 0
@@ -7432,6 +7534,129 @@
         thresholds:
           - operator: '>'
             value: 1800
+        unsupported: ""
+- source: fleet/alerts/fleet-prometheusRule.yaml
+  group: fleet
+  alert: AlertSuppressionApiThrottled
+  occurrence: 1
+  input: |
+    sum by (api, cluster) (
+      rate(alertsuppression_api_requests_total{result="throttled"}[10m])
+    ) > 0
+  plan:
+    expression: sum by (api, cluster) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+    conditions:
+      - expression: sum by (api, cluster) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+        path: root
+        queries:
+          - expression: sum by (api, cluster) (rate(alertsuppression_api_requests_total{result="throttled"}[10m]))
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 0
+        unsupported: ""
+- source: fleet/alerts/fleet-prometheusRule.yaml
+  group: fleet
+  alert: AlertSuppressionControllerNotReconciling
+  occurrence: 1
+  input: |
+    sum by (cluster) (
+      increase(workqueue_adds_total{namespace="fleet", name="AlertSuppressionController"}[15m])
+    ) == 0
+  plan:
+    expression: sum by (cluster) (increase(workqueue_adds_total{name="AlertSuppressionController",namespace="fleet"}[15m])) == 0
+    conditions:
+      - expression: sum by (cluster) (increase(workqueue_adds_total{name="AlertSuppressionController",namespace="fleet"}[15m])) == 0
+        path: root
+        queries:
+          - expression: sum by (cluster) (increase(workqueue_adds_total{name="AlertSuppressionController",namespace="fleet"}[15m]))
+            role: signal
+        thresholds:
+          - operator: ==
+            value: 0
+        unsupported: ""
+- source: fleet/alerts/fleet-prometheusRule.yaml
+  group: fleet
+  alert: AlertSuppressionKustoCompensationFailing
+  occurrence: 1
+  input: |
+    sum by (scope, cluster) (
+      increase(alertsuppression_compensation_failures_total[15m])
+    ) > 0
+  plan:
+    expression: sum by (scope, cluster) (increase(alertsuppression_compensation_failures_total[15m])) > 0
+    conditions:
+      - expression: sum by (scope, cluster) (increase(alertsuppression_compensation_failures_total[15m])) > 0
+        path: root
+        queries:
+          - expression: sum by (scope, cluster) (increase(alertsuppression_compensation_failures_total[15m]))
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 0
+        unsupported: ""
+- source: fleet/alerts/fleet-prometheusRule.yaml
+  group: fleet
+  alert: AlertSuppressionReconcileErrors
+  occurrence: 1
+  input: |
+    sum by (task, cluster) (
+      rate(alertsuppression_reconcile_total{result="error"}[15m])
+    )
+    /
+    sum by (task, cluster) (
+      rate(alertsuppression_reconcile_total[15m])
+    )
+    > 0.5
+  plan:
+    expression: sum by (task, cluster) (rate(alertsuppression_reconcile_total{result="error"}[15m])) / sum by (task, cluster) (rate(alertsuppression_reconcile_total[15m])) > 0.5
+    conditions:
+      - expression: sum by (task, cluster) (rate(alertsuppression_reconcile_total{result="error"}[15m])) / sum by (task, cluster) (rate(alertsuppression_reconcile_total[15m])) > 0.5
+        path: root
+        queries:
+          - expression: sum by (task, cluster) (rate(alertsuppression_reconcile_total{result="error"}[15m])) / sum by (task, cluster) (rate(alertsuppression_reconcile_total[15m]))
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 0.5
+        unsupported: ""
+- source: fleet/alerts/fleet-prometheusRule.yaml
+  group: fleet
+  alert: AlertSuppressionRuleCountNearCap
+  occurrence: 1
+  input: |
+    max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+  plan:
+    expression: max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+    conditions:
+      - expression: max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+        path: root
+        queries:
+          - expression: max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="apr"})
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 800
+        unsupported: ""
+- source: fleet/alerts/fleet-prometheusRule.yaml
+  group: fleet
+  alert: AlertSuppressionRuleStuckPastWindow
+  occurrence: 1
+  input: |
+    max by (subscription, cluster) (
+      alertsuppression_stuck_rules{mechanism="apr"}
+    ) > 0
+  plan:
+    expression: max by (subscription, cluster) (alertsuppression_stuck_rules{mechanism="apr"}) > 0
+    conditions:
+      - expression: max by (subscription, cluster) (alertsuppression_stuck_rules{mechanism="apr"}) > 0
+        path: root
+        queries:
+          - expression: max by (subscription, cluster) (alertsuppression_stuck_rules{mechanism="apr"})
+            role: signal
+        thresholds:
+          - operator: '>'
+            value: 0
         unsupported: ""
 - source: fleet/alerts/fleet-prometheusRule.yaml
   group: fleet

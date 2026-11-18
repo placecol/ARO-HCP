@@ -42,6 +42,15 @@ type ControllerContext struct {
 	AMWWorkspaceResourceIDs []string
 	AMWScalingPollInterval  time.Duration
 
+	// AlertSup* carries the alert suppression controller's
+	// configuration; an empty scope map leaves the controller a no-op.
+	AlertSupPollInterval    time.Duration
+	AlertSupScopes          map[string]string
+	AlertSupPromRuleGroupRG string
+	AlertSupAprRG           string
+	AlertSupEHNamespace     string
+	AlertSupEHName          string
+
 	FleetInformers                      fleetinformers.FleetInformers
 	UnionKubeApplierInformers           *unionkubeapplierinformers.UnionKubeApplierInformers
 	UnionKubeApplierInformersController *unionkubeapplierinformers.UnionKubeApplierInformersController

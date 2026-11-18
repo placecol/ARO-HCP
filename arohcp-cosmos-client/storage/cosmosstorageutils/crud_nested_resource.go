@@ -158,10 +158,13 @@ func (FleetPartitionKeyDeriver) PartitionKeyFromObject(obj any) (string, error) 
 
 // ProviderNamespacePartitionKeyDeriver partitions every document it governs
 // into a single shared partition keyed by the lowercased ARO provider namespace
-// (coreapi.ProviderNamespace). Fleet-global singletons that have no natural
-// sharding dimension — e.g. ControlPlaneVersionRollout, of which there is one
-// per y-stream channel and only a handful fleet-wide — use this so they all
-// live in one partition and can be read/listed with a single-partition query.
+// (coreapi.ProviderNamespace). Fleet-global documents that have no natural
+// sharding dimension use this so they all live in one partition and can be
+// read/listed with a single-partition query: ControlPlaneVersionRollout (one
+// per y-stream channel, only a handful fleet-wide), the AlertRuleCatalogEntry
+// set (bounded by the number of alert rules deployed to the region's Azure
+// Monitor Workspaces), and the AlertSuppressionRule set (bounded by operator
+// activity, each one tied to a time-bounded window).
 type ProviderNamespacePartitionKeyDeriver struct{}
 
 func (ProviderNamespacePartitionKeyDeriver) PartitionKey(_ *azcorearm.ResourceID, _ string) (string, error) {
@@ -170,7 +173,7 @@ func (ProviderNamespacePartitionKeyDeriver) PartitionKey(_ *azcorearm.ResourceID
 
 func (ProviderNamespacePartitionKeyDeriver) PartitionKeyFromObject(obj any) (string, error) {
 	switch obj.(type) {
-	case *fleetapi.ControlPlaneVersionRollout:
+	case *fleetapi.ControlPlaneVersionRollout, *fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertSuppressionRule:
 		return strings.ToLower(coreapi.ProviderNamespace), nil
 	default:
 		return "", fmt.Errorf("provider-namespace partitioning does not apply to %T", obj)

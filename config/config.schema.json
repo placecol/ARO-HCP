@@ -3772,6 +3772,10 @@
     "regionRG": {
       "$ref": "#/definitions/resourceGroupName"
     },
+    "aprRG": {
+      "$ref": "#/definitions/resourceGroupName",
+      "description": "Dedicated regional resource group for alert processing rules rendered by the fleet alert suppression controller."
+    },
     "serviceKeyVault": {
       "type": "object",
       "properties": {
@@ -4155,6 +4159,7 @@
     "oidc",
     "region",
     "regionRG",
+    "aprRG",
     "serviceKeyVault",
     "serviceTreeId",
     "sessiongate",

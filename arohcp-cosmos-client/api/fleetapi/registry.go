@@ -32,6 +32,9 @@ const (
 	HCPResourceRequirementsResourceName     = "default"
 
 	ControlPlaneVersionRolloutResourceTypeName = "controlPlaneVersionRollouts"
+
+	AlertRuleCatalogEntryResourceTypeName = "alertRuleCatalogEntries"
+	AlertSuppressionRuleResourceTypeName  = "alertSuppressionRules"
 )
 
 var (
@@ -43,4 +46,7 @@ var (
 	HCPResourceRequirementsResourceType     = azcorearm.NewResourceType(coreapi.ProviderNamespace, HCPResourceRequirementsResourceTypeName)
 
 	ControlPlaneVersionRolloutResourceType = azcorearm.NewResourceType(coreapi.ProviderNamespace, ControlPlaneVersionRolloutResourceTypeName)
+
+	AlertRuleCatalogEntryResourceType = azcorearm.NewResourceType(coreapi.ProviderNamespace, AlertRuleCatalogEntryResourceTypeName)
+	AlertSuppressionRuleResourceType  = azcorearm.NewResourceType(coreapi.ProviderNamespace, AlertSuppressionRuleResourceTypeName)
 )

@@ -3,7 +3,7 @@ module github.com/Azure/ARO-HCP/swift-recorder
 go 1.26.0
 
 require (
-	github.com/Azure/ARO-HCP/internal v0.0.0-00010101000000-000000000000
+	github.com/Azure/ARO-HCP/internal v0.0.0-20261201220041-91e2a84533d7
 	github.com/go-logr/logr v1.4.4
 	github.com/google/uuid v1.6.0
 	github.com/openshift/api v0.0.0-20260930220732-5588d747a72b

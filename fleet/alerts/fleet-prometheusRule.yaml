@@ -66,3 +66,86 @@ spec:
         description: 'Fleet controller {{ $labels.controller }} has panicked {{ printf "%.0f" $value }} time(s) in the last 5 minutes.'
         runbook_url: 'TBD'
         summary: 'Fleet controller {{ $labels.controller }} is panicking'
+    - alert: AlertSuppressionControllerNotReconciling
+      # The workqueue adds counter increments on every poll tick (JitterUntil
+      # with sliding=true); no adds for 15 minutes means no reconcile and no
+      # elected leader, so suppressions are neither applied nor cleared.
+      expr: |
+        sum by (cluster) (
+          increase(workqueue_adds_total{namespace="fleet", name="AlertSuppressionController"}[15m])
+        ) == 0
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        description: 'The alert suppression controller has not reconciled for 15 minutes; suppressions are neither applied nor cleared.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression controller is not reconciling'
+    - alert: AlertSuppressionReconcileErrors
+      expr: |
+        sum by (task, cluster) (
+          rate(alertsuppression_reconcile_total{result="error"}[15m])
+        )
+        /
+        sum by (task, cluster) (
+          rate(alertsuppression_reconcile_total[15m])
+        )
+        > 0.5
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        description: 'The alert suppression controller {{ $labels.task }} task is failing more than half of its reconciles; desired suppression state is drifting from actual state.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression {{ $labels.task }} reconcile error rate is high'
+    - alert: AlertSuppressionRuleStuckPastWindow
+      # Rendered alert processing rules are deleted once their suppression
+      # window elapses or their suppression is cleared; rules that could not
+      # be deleted can silently mask real alerts.
+      expr: |
+        max by (subscription, cluster) (
+          alertsuppression_stuck_rules{mechanism="apr"}
+        ) > 0
+      for: 15m
+      labels:
+        severity: critical
+      annotations:
+        description: 'Rendered alert processing rules in subscription {{ $labels.subscription }} persist past their suppression window or after their suppression was cleared; a stuck rule can silently mask real alerts.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression rules stuck past their window in subscription {{ $labels.subscription }}'
+    - alert: AlertSuppressionKustoCompensationFailing
+      expr: |
+        sum by (scope, cluster) (
+          increase(alertsuppression_compensation_failures_total[15m])
+        ) > 0
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        description: 'The alert suppression controller could not keep {{ $labels.scope }} suppressed alerts flowing to kusto; suppressed alert reporting is impacted.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression kusto compensation is failing for scope {{ $labels.scope }}'
+    - alert: AlertSuppressionRuleCountNearCap
+      # Azure caps alert processing rules at 1000 per subscription; alert
+      # at 80% so new suppressions fail loudly before the cap is hit.
+      expr: |
+        max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+      for: 10m
+      labels:
+        severity: warning
+      annotations:
+        description: 'Rendered alert processing rules in subscription {{ $labels.subscription }} are near the 1000-per-subscription cap; new suppressions will begin to fail.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression rule count near the cap in subscription {{ $labels.subscription }}'
+    - alert: AlertSuppressionApiThrottled
+      expr: |
+        sum by (api, cluster) (
+          rate(alertsuppression_api_requests_total{result="throttled"}[10m])
+        ) > 0
+      for: 10m
+      labels:
+        severity: warning
+      annotations:
+        description: 'The alert suppression controller is being throttled by the {{ $labels.api }} API; reconcile is falling behind Azure rate limits.'
+        runbook_url: 'TBD'
+        summary: 'Alert suppression controller requests to the {{ $labels.api }} API are throttled'

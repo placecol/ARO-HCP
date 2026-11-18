@@ -70,6 +70,12 @@ type Manager struct {
 	AzureClientOptions      *policy.ClientOptions
 	NodePoolProfile         *compute.Profile
 	NodePoolZones           []string
+	AlertSupPollInterval    time.Duration
+	AlertSupScopes          map[string]string
+	AlertSupPromRuleGroupRG string
+	AlertSupAprRG           string
+	AlertSupEHNamespace     string
+	AlertSupEHName          string
 }
 
 // Run starts the fleet controller manager. It serves /healthz, /startupz and /metrics,

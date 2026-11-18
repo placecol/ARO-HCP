@@ -1139,6 +1139,174 @@ resource fleet 'Microsoft.AlertsManagement/prometheusRuleGroups@2023-03-01' = {
         for: 'PT1M'
         severity: severityCeiling > 0 ? max(3, severityCeiling) : 3
       }
+      {
+        actions: [
+          for g in actionGroups: {
+            actionGroupId: g
+            actionProperties: {
+              'IcM.Title': '#$.labels.cluster#: #$.annotations.title#'
+              'IcM.CorrelationId': '#$.annotations.correlationId#'
+            }
+          }
+        ]
+        alert: 'AlertSuppressionControllerNotReconciling'
+        enabled: true
+        labels: {
+          component: 'fleet'
+          severity: 'warning'
+        }
+        annotations: {
+          correlationId: 'AlertSuppressionControllerNotReconciling/{{ $labels.cluster }}'
+          description: 'The alert suppression controller has not reconciled for 15 minutes; suppressions are neither applied nor cleared.'
+          info: 'The alert suppression controller has not reconciled for 15 minutes; suppressions are neither applied nor cleared.'
+          runbook_url: 'TBD'
+          summary: 'Alert suppression controller is not reconciling'
+          title: 'Alert suppression controller is not reconciling'
+        }
+        expression: 'sum by (cluster, region) (increase(workqueue_adds_total{name="AlertSuppressionController",namespace="fleet"}[15m])) == 0'
+        for: 'PT15M'
+        severity: severityCeiling > 0 ? max(3, severityCeiling) : 3
+      }
+      {
+        actions: [
+          for g in actionGroups: {
+            actionGroupId: g
+            actionProperties: {
+              'IcM.Title': '#$.labels.cluster#: #$.annotations.title#'
+              'IcM.CorrelationId': '#$.annotations.correlationId#'
+            }
+          }
+        ]
+        alert: 'AlertSuppressionReconcileErrors'
+        enabled: true
+        labels: {
+          component: 'fleet'
+          severity: 'warning'
+        }
+        annotations: {
+          correlationId: 'AlertSuppressionReconcileErrors/{{ $labels.cluster }}/{{ $labels.task }}'
+          description: 'The alert suppression controller {{ $labels.task }} task is failing more than half of its reconciles; desired suppression state is drifting from actual state.'
+          info: 'The alert suppression controller {{ $labels.task }} task is failing more than half of its reconciles; desired suppression state is drifting from actual state.'
+          runbook_url: 'TBD'
+          summary: 'Alert suppression {{ $labels.task }} reconcile error rate is high'
+          title: 'Alert suppression {{ $labels.task }} reconcile error rate is high'
+        }
+        expression: 'sum by (task, cluster, region) (rate(alertsuppression_reconcile_total{result="error"}[15m])) / sum by (task, cluster, region) (rate(alertsuppression_reconcile_total[15m])) > 0.5'
+        for: 'PT15M'
+        severity: severityCeiling > 0 ? max(3, severityCeiling) : 3
+      }
+      {
+        actions: [
+          for g in actionGroups: {
+            actionGroupId: g
+            actionProperties: {
+              'IcM.Title': '#$.labels.cluster#: #$.annotations.title#'
+              'IcM.CorrelationId': '#$.annotations.correlationId#'
+            }
+          }
+        ]
+        alert: 'AlertSuppressionRuleStuckPastWindow'
+        enabled: true
+        labels: {
+          component: 'fleet'
+          severity: 'critical'
+        }
+        annotations: {
+          correlationId: 'AlertSuppressionRuleStuckPastWindow/{{ $labels.cluster }}/{{ $labels.subscription }}'
+          description: 'Rendered alert processing rules in subscription {{ $labels.subscription }} persist past their suppression window or after their suppression was cleared; a stuck rule can silently mask real alerts.'
+          info: 'Rendered alert processing rules in subscription {{ $labels.subscription }} persist past their suppression window or after their suppression was cleared; a stuck rule can silently mask real alerts.'
+          runbook_url: 'TBD'
+          summary: 'Alert suppression rules stuck past their window in subscription {{ $labels.subscription }}'
+          title: 'Alert suppression rules stuck past their window in subscription {{ $labels.subscription }}'
+        }
+        expression: 'max by (subscription, cluster, region) (alertsuppression_stuck_rules{mechanism="apr"}) > 0'
+        for: 'PT15M'
+        severity: severityCeiling > 0 ? max(2, severityCeiling) : 2
+      }
+      {
+        actions: [
+          for g in actionGroups: {
+            actionGroupId: g
+            actionProperties: {
+              'IcM.Title': '#$.labels.cluster#: #$.annotations.title#'
+              'IcM.CorrelationId': '#$.annotations.correlationId#'
+            }
+          }
+        ]
+        alert: 'AlertSuppressionKustoCompensationFailing'
+        enabled: true
+        labels: {
+          component: 'fleet'
+          severity: 'warning'
+        }
+        annotations: {
+          correlationId: 'AlertSuppressionKustoCompensationFailing/{{ $labels.cluster }}/{{ $labels.scope }}'
+          description: 'The alert suppression controller could not keep {{ $labels.scope }} suppressed alerts flowing to kusto; suppressed alert reporting is impacted.'
+          info: 'The alert suppression controller could not keep {{ $labels.scope }} suppressed alerts flowing to kusto; suppressed alert reporting is impacted.'
+          runbook_url: 'TBD'
+          summary: 'Alert suppression kusto compensation is failing for scope {{ $labels.scope }}'
+          title: 'Alert suppression kusto compensation is failing for scope {{ $labels.scope }}'
+        }
+        expression: 'sum by (scope, cluster, region) (increase(alertsuppression_compensation_failures_total[15m])) > 0'
+        for: 'PT15M'
+        severity: severityCeiling > 0 ? max(3, severityCeiling) : 3
+      }
+      {
+        actions: [
+          for g in actionGroups: {
+            actionGroupId: g
+            actionProperties: {
+              'IcM.Title': '#$.labels.cluster#: #$.annotations.title#'
+              'IcM.CorrelationId': '#$.annotations.correlationId#'
+            }
+          }
+        ]
+        alert: 'AlertSuppressionRuleCountNearCap'
+        enabled: true
+        labels: {
+          component: 'fleet'
+          severity: 'warning'
+        }
+        annotations: {
+          correlationId: 'AlertSuppressionRuleCountNearCap/{{ $labels.cluster }}/{{ $labels.subscription }}'
+          description: 'Rendered alert processing rules in subscription {{ $labels.subscription }} are near the 1000-per-subscription cap; new suppressions will begin to fail.'
+          info: 'Rendered alert processing rules in subscription {{ $labels.subscription }} are near the 1000-per-subscription cap; new suppressions will begin to fail.'
+          runbook_url: 'TBD'
+          summary: 'Alert suppression rule count near the cap in subscription {{ $labels.subscription }}'
+          title: 'Alert suppression rule count near the cap in subscription {{ $labels.subscription }}'
+        }
+        expression: 'max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"}) > 800'
+        for: 'PT10M'
+        severity: severityCeiling > 0 ? max(3, severityCeiling) : 3
+      }
+      {
+        actions: [
+          for g in actionGroups: {
+            actionGroupId: g
+            actionProperties: {
+              'IcM.Title': '#$.labels.cluster#: #$.annotations.title#'
+              'IcM.CorrelationId': '#$.annotations.correlationId#'
+            }
+          }
+        ]
+        alert: 'AlertSuppressionApiThrottled'
+        enabled: true
+        labels: {
+          component: 'fleet'
+          severity: 'warning'
+        }
+        annotations: {
+          correlationId: 'AlertSuppressionApiThrottled/{{ $labels.cluster }}/{{ $labels.api }}'
+          description: 'The alert suppression controller is being throttled by the {{ $labels.api }} API; reconcile is falling behind Azure rate limits.'
+          info: 'The alert suppression controller is being throttled by the {{ $labels.api }} API; reconcile is falling behind Azure rate limits.'
+          runbook_url: 'TBD'
+          summary: 'Alert suppression controller requests to the {{ $labels.api }} API are throttled'
+          title: 'Alert suppression controller requests to the {{ $labels.api }} API are throttled'
+        }
+        expression: 'sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0'
+        for: 'PT10M'
+        severity: severityCeiling > 0 ? max(3, severityCeiling) : 3
+      }
     ]
     scopes: [
       azureMonitoring

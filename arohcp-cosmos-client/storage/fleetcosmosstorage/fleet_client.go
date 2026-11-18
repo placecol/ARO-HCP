@@ -45,6 +45,8 @@ type FleetDBClient interface {
 	Stamps() StampsCRUD
 	HCPResourceRequirements() cosmosstorageutils.ResourceCRUD[fleetapi.HCPResourceRequirements, *fleetapi.HCPResourceRequirements]
 	ControlPlaneVersionRollouts() cosmosstorageutils.ValidatingResourceCRUD[fleetapi.ControlPlaneVersionRollout, *fleetapi.ControlPlaneVersionRollout]
+	AlertRuleCatalogEntries() cosmosstorageutils.ResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry]
+	AlertSuppressionRules() cosmosstorageutils.ResourceCRUD[fleetapi.AlertSuppressionRule, *fleetapi.AlertSuppressionRule]
 	GlobalListers() FleetGlobalListers
 }
 
@@ -137,6 +139,24 @@ func (c *cosmosFleetDBClient) ControlPlaneVersionRollouts() cosmosstorageutils.V
 		validation.ValidateControlPlaneVersionRolloutCreate,
 		validation.ValidateControlPlaneVersionRolloutUpdate,
 	)
+}
+
+func (c *cosmosFleetDBClient) AlertRuleCatalogEntries() cosmosstorageutils.ResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry] {
+	// Alert rule catalog entries share the provider-namespace partition: the
+	// catalog is bounded by the number of alert rules deployed to the region's
+	// Azure Monitor Workspaces, and a single-partition query lists all of it.
+	return cosmosstorageutils.NewCosmosResourceCRUDWithStrategies[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry, cosmosstorageutils.GenericDocument[fleetapi.AlertRuleCatalogEntry]](
+		c.container, nil, fleetapi.AlertRuleCatalogEntryResourceType,
+		cosmosstorageutils.ProviderNamespacePartitionKeyDeriver{}, cosmosstorageutils.FleetResourceIDBuilder{})
+}
+
+func (c *cosmosFleetDBClient) AlertSuppressionRules() cosmosstorageutils.ResourceCRUD[fleetapi.AlertSuppressionRule, *fleetapi.AlertSuppressionRule] {
+	// Alert suppression rules share the provider-namespace partition: active
+	// suppressions are few (each is tied to a bounded window), and a
+	// single-partition query lists all of them.
+	return cosmosstorageutils.NewCosmosResourceCRUDWithStrategies[fleetapi.AlertSuppressionRule, *fleetapi.AlertSuppressionRule, cosmosstorageutils.GenericDocument[fleetapi.AlertSuppressionRule]](
+		c.container, nil, fleetapi.AlertSuppressionRuleResourceType,
+		cosmosstorageutils.ProviderNamespacePartitionKeyDeriver{}, cosmosstorageutils.FleetResourceIDBuilder{})
 }
 
 func (c *cosmosFleetDBClient) GlobalListers() FleetGlobalListers {

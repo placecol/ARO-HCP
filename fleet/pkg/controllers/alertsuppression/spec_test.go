@@ -1,0 +1,318 @@
+// Copyright 2026 Microsoft Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package alertsuppression
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertprocessingrules/armalertprocessingrules"
+
+	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
+)
+
+func TestIsInWindow(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	start := now.Add(-time.Hour)
+	end := now.Add(time.Hour)
+
+	require.True(t, IsInWindow(now, start, end), "inside the window")
+	require.True(t, IsInWindow(start, start, end), "the start boundary is included")
+	require.False(t, IsInWindow(end, start, end), "the end boundary is excluded")
+	require.False(t, IsInWindow(now, now.Add(time.Hour), now.Add(2*time.Hour)), "before start")
+	require.False(t, IsInWindow(now, now.Add(-2*time.Hour), now.Add(-time.Hour)), "after end")
+}
+
+func TestShardFilters(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		filters []string
+		size    int
+		want    [][]string
+	}{
+		{
+			name:    "empty filter list yields no shards",
+			filters: nil,
+			size:    5,
+			want:    nil,
+		},
+		{
+			name:    "fewer than the shard size stays one shard",
+			filters: []string{"a", "b"},
+			size:    5,
+			want:    [][]string{{"a", "b"}},
+		},
+		{
+			name:    "exactly the shard size stays one shard",
+			filters: []string{"a", "b", "c", "d", "e"},
+			size:    5,
+			want:    [][]string{{"a", "b", "c", "d", "e"}},
+		},
+		{
+			name:    "one over the shard size splits into two",
+			filters: []string{"a", "b", "c", "d", "e", "f"},
+			size:    5,
+			want:    [][]string{{"a", "b", "c", "d", "e"}, {"f"}},
+		},
+		{
+			name:    "many shards preserve order and content",
+			filters: []string{"1", "2", "3", "4", "5", "6", "7"},
+			size:    3,
+			want:    [][]string{{"1", "2", "3"}, {"4", "5", "6"}, {"7"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, ShardFilters(tt.filters, tt.size))
+		})
+	}
+}
+
+func TestAPRResourceName(t *testing.T) {
+	t.Parallel()
+
+	name := APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0)
+
+	// The slug makes the rule recognizable, the hash disambiguates, and the
+	// scope and shard index complete the identity.
+	require.True(t, strings.HasPrefix(name, "kubepodnotready-"), "name %q should start with the alert slug", name)
+	require.True(t, strings.HasSuffix(name, "-hcps-0"), "name %q should end with scope and shard", name)
+	require.Len(t, strings.Split(name, "-"), 4, "name %q should be <slug>-<hash>-<scope>-<shard>", name)
+
+	// Names are deterministic and differ per shard, scope, and rule.
+	require.Equal(t, name, APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0))
+	require.NotEqual(t, name, APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 1))
+	require.NotEqual(t, name, APRResourceName("services", "kubernetes-apps/KubePodNotReady", 0))
+	require.NotEqual(t, name, APRResourceName("hcps", "kubernetes-apps/KubeDeploymentNotReady", 0))
+
+	// The same alert name in two rule groups must not collide.
+	a := APRResourceName("hcps", "group-one/ClusterDown", 0)
+	b := APRResourceName("hcps", "group-two/ClusterDown", 0)
+	require.NotEqual(t, a, b, "same alert name in different groups must produce distinct rules")
+
+	// Alert rule names with zero or multiple separators are supported; the
+	// slug is the last segment, or the whole name when there is none.
+	require.True(t, strings.HasPrefix(APRResourceName("hcps", "ClusterDown", 0), "clusterdown-"),
+		"a name without a separator uses the whole name as the slug")
+	require.True(t, strings.HasPrefix(APRResourceName("hcps", "group/one/ClusterDown", 0), "clusterdown-"),
+		"a name with multiple separators uses the last segment as the slug")
+	require.NotEqual(t,
+		APRResourceName("hcps", "group/one/ClusterDown", 0),
+		APRResourceName("hcps", "group/two/ClusterDown", 0),
+		"the same last segment under different prefixes must produce distinct rules")
+
+	// Very long alert names stay within the ARM limit.
+	long := strings.Repeat("A", 300)
+	require.LessOrEqual(t, len(APRResourceName("services", "grp/"+long, 99)), maxAPRNameLength)
+}
+
+func TestFormatScheduleTime(t *testing.T) {
+	t.Parallel()
+
+	in := time.Date(2026, 11, 30, 23, 4, 5, 0, time.FixedZone("PST", -8*3600))
+	require.Equal(t, "2026-12-01T07:04:05", FormatScheduleTime(in), "times are rendered UTC without a timezone suffix")
+}
+
+func testSuppression() *fleetapi.AlertSuppressionRule {
+	return &fleetapi.AlertSuppressionRule{
+		Spec: fleetapi.AlertSuppressionRuleSpec{
+			Scope:         "hcps",
+			AlertRuleName: "kubernetes-apps/KubePodNotReady",
+			Filters:       []string{"cluster-one", "cluster-two"},
+			Jira:          "ARO-1234",
+			Reason:        "Noisy customer during known-issue investigation",
+			Start:         metav1.Time{Time: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)},
+			End:           metav1.Time{Time: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
+		},
+	}
+}
+
+const testAMWResourceID = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test-rg/providers/Microsoft.Monitor/accounts/hcps-test"
+
+func TestRenderAlertProcessingRule(t *testing.T) {
+	t.Parallel()
+
+	suppression := testSuppression()
+	rule := RenderAlertProcessingRule(suppression, testAMWResourceID, suppression.Spec.Filters, 0)
+
+	require.Equal(t, "Global", *rule.Location)
+	require.Equal(t, purposeTagValue, *rule.Tags[purposeTagKey])
+	require.Equal(t, "hcps", *rule.Tags[scopeTagKey])
+	require.Equal(t, "kubernetes-apps/KubePodNotReady", *rule.Tags[alertRuleTagKey])
+	require.Equal(t, "ARO-1234", *rule.Tags[jiraTagKey])
+	require.Equal(t, "ARO HCP alert suppression (jira: ARO-1234): Noisy customer during known-issue investigation", *rule.Properties.Description)
+	require.True(t, *rule.Properties.Enabled)
+	require.Equal(t, []*string{to.Ptr(testAMWResourceID)}, rule.Properties.Scopes)
+
+	// Conditions: the alert rule, only firing alerts, and the shard's filters.
+	require.Len(t, rule.Properties.Conditions, 3)
+	require.Equal(t, armalertprocessingrules.FieldAlertRuleName, *rule.Properties.Conditions[0].Field)
+	require.Equal(t, armalertprocessingrules.OperatorEquals, *rule.Properties.Conditions[0].Operator)
+	require.Equal(t, []*string{to.Ptr("kubernetes-apps/KubePodNotReady")}, rule.Properties.Conditions[0].Values)
+	require.Equal(t, armalertprocessingrules.FieldMonitorCondition, *rule.Properties.Conditions[1].Field)
+	require.Equal(t, []*string{to.Ptr("Fired")}, rule.Properties.Conditions[1].Values)
+	require.Equal(t, armalertprocessingrules.FieldAlertContext, *rule.Properties.Conditions[2].Field)
+	require.Equal(t, armalertprocessingrules.OperatorContains, *rule.Properties.Conditions[2].Operator)
+	require.Equal(t, []*string{to.Ptr("cluster-one"), to.Ptr("cluster-two")}, rule.Properties.Conditions[2].Values)
+
+	// The window is carried as the rule's own schedule so Azure enforces expiry.
+	require.Equal(t, "2026-11-30T00:00:00", *rule.Properties.Schedule.EffectiveFrom)
+	require.Equal(t, "2026-12-01T00:00:00", *rule.Properties.Schedule.EffectiveUntil)
+
+	// The action removes all action groups, which withholds the ICM page
+	// (and the Event Hub flow the controller compensates).
+	require.Len(t, rule.Properties.Actions, 1)
+	require.IsType(t, &armalertprocessingrules.RemoveAllActionGroups{}, rule.Properties.Actions[0])
+}
+
+func TestRenderAlertProcessingRuleWholeAlert(t *testing.T) {
+	t.Parallel()
+
+	suppression := testSuppression()
+	suppression.Spec.Filters = nil
+
+	rule := RenderAlertProcessingRule(suppression, testAMWResourceID, nil, 0)
+
+	// Whole-alert suppression has no AlertContext condition.
+	require.Len(t, rule.Properties.Conditions, 2)
+	for _, condition := range rule.Properties.Conditions {
+		require.NotEqual(t, armalertprocessingrules.FieldAlertContext, *condition.Field)
+	}
+}
+
+func TestDesiredAPRRules(t *testing.T) {
+	t.Parallel()
+
+	t.Run("whole alert renders a single rule", func(t *testing.T) {
+		t.Parallel()
+		suppression := testSuppression()
+		suppression.Spec.Filters = nil
+
+		rules := DesiredAPRRules(suppression, testAMWResourceID)
+		require.Len(t, rules, 1)
+	})
+
+	t.Run("six filters render two sharded rules", func(t *testing.T) {
+		t.Parallel()
+		suppression := testSuppression()
+		suppression.Spec.Filters = []string{"c1", "c2", "c3", "c4", "c5", "c6"}
+
+		rules := DesiredAPRRules(suppression, testAMWResourceID)
+		require.Len(t, rules, 2, "the 5-value APR condition limit shards six filters across two rules")
+
+		shard0 := rules[APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0)]
+		shard1 := rules[APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 1)]
+		require.NotNil(t, shard0)
+		require.NotNil(t, shard1)
+		require.Len(t, shard0.Properties.Conditions[2].Values, 5)
+		require.Len(t, shard1.Properties.Conditions[2].Values, 1)
+		require.Equal(t, []*string{to.Ptr("c6")}, shard1.Properties.Conditions[2].Values)
+	})
+}
+
+func TestAPRMatchesDesired(t *testing.T) {
+	t.Parallel()
+
+	suppression := testSuppression()
+	render := func() armalertprocessingrules.AlertProcessingRule {
+		return RenderAlertProcessingRule(suppression, testAMWResourceID, suppression.Spec.Filters, 0)
+	}
+	desired := render()
+
+	t.Run("a round-tripped rule matches", func(t *testing.T) {
+		t.Parallel()
+		// Give the actual rule the server-populated fields Azure returns;
+		// they must not affect equivalence.
+		actual := render()
+		actual.ID = to.Ptr("/subscriptions/00000000-0000-0000-000000000000/resourceGroups/test-rg/providers/Microsoft.AlertsManagement/actionRules/whatever")
+		actual.Type = to.Ptr("Microsoft.AlertsManagement/actionRules")
+		actual.Tags["someOtherTag"] = to.Ptr("not ours")
+		require.True(t, APRMatchesDesired(actual, desired))
+	})
+
+	t.Run("drifted schedule does not match", func(t *testing.T) {
+		t.Parallel()
+		actual := render()
+		actual.Properties.Schedule.EffectiveUntil = to.Ptr("2027-01-01T00:00:00")
+		require.False(t, APRMatchesDesired(actual, desired))
+	})
+
+	t.Run("changed filters do not match", func(t *testing.T) {
+		t.Parallel()
+		actual := render()
+		actual.Properties.Conditions[2].Values = []*string{to.Ptr("cluster-one")}
+		require.False(t, APRMatchesDesired(actual, desired))
+	})
+
+	t.Run("reordered conditions and filter values still match", func(t *testing.T) {
+		t.Parallel()
+		actual := render()
+		actual.Properties.Conditions[0], actual.Properties.Conditions[1] = actual.Properties.Conditions[1], actual.Properties.Conditions[0]
+		actual.Properties.Conditions[2].Values = []*string{to.Ptr("cluster-two"), to.Ptr("cluster-one")}
+		require.True(t, APRMatchesDesired(actual, desired))
+	})
+
+	t.Run("disabled rule does not match", func(t *testing.T) {
+		t.Parallel()
+		actual := render()
+		actual.Properties.Enabled = to.Ptr(false)
+		require.False(t, APRMatchesDesired(actual, desired))
+	})
+
+	t.Run("nil properties does not match", func(t *testing.T) {
+		t.Parallel()
+		require.False(t, APRMatchesDesired(armalertprocessingrules.AlertProcessingRule{}, desired))
+	})
+}
+
+func TestIsOwnedAPR(t *testing.T) {
+	t.Parallel()
+
+	suppression := testSuppression()
+	owned := RenderAlertProcessingRule(suppression, testAMWResourceID, nil, 0)
+	require.True(t, IsOwnedAPR(owned))
+
+	legacy := armalertprocessingrules.AlertProcessingRule{
+		Tags: map[string]*string{purposeTagKey: to.Ptr("alert-processing-rule")},
+	}
+	require.False(t, IsOwnedAPR(legacy), "the legacy direct-ARM admin route's rules are not adopted")
+
+	require.False(t, IsOwnedAPR(armalertprocessingrules.AlertProcessingRule{}), "untagged rules are not adopted")
+}
+
+func TestDocumentNameHash(t *testing.T) {
+	t.Parallel()
+
+	// The hash is over the lowercased identity, so case differences in the
+	// alert rule name do not produce different rules for the same document.
+	require.Equal(t,
+		documentNameHash("hcps", "kubernetes-apps/KubePodNotReady"),
+		documentNameHash("HCPS", "kubernetes-apps/kubepodnotready"))
+	require.NotEqual(t,
+		documentNameHash("hcps", "kubernetes-apps/KubePodNotReady"),
+		documentNameHash("services", "kubernetes-apps/KubePodNotReady"))
+	require.Len(t, documentNameHash("hcps", "kubernetes-apps/KubePodNotReady"), 8)
+}

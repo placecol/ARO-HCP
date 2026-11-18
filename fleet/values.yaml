@@ -33,6 +33,25 @@ amwScaling:
   pollInterval: "{{ .monitoring.amwScaling.pollInterval }}"
   svcAzureMonitorWorkspaceId: "__svcAzureMonitorWorkspaceId__"
   hcpAzureMonitorWorkspaceId: "__hcpAzureMonitorWorkspaceId__"
+alertSuppression:
+  # The regional Azure Monitor Workspaces, one per suppression scope
+  # (services, hcps); suppressions are scoped to a single workspace and
+  # its alert rules.
+  svcAzureMonitorWorkspaceId: "__svcAzureMonitorWorkspaceId__"
+  hcpAzureMonitorWorkspaceId: "__hcpAzureMonitorWorkspaceId__"
+  # The regional resource group hosting the Prometheus rule groups (the
+  # alert rule catalog source); the controller only reads from it.
+  ruleGroupsResourceGroup: "{{ .regionRG }}"
+  # The dedicated resource group where the controller renders alert
+  # processing rules (suppression actual state), keeping its write blast
+  # radius limited to the resources it owns.
+  aprResourceGroup: "{{ .aprRG }}"
+  # Kusto sync (compensation of suppressed alerts to the alert events
+  # Event Hub) is disabled while the admin handlers and the controller are
+  # under test: no Event Hub is configured, so the controller runs without
+  # compensation (empty namespace and hub name is the "off" state).
+  eventHubNamespace: ""
+  eventHubName: ""
 azureRegionAvailabilityZoneCount: {{ .azureRegionAvailabilityZoneCount }}
 nodePoolPlanning:
   profile: '{{ .fleet.nodePoolPlanning.profile }}'
