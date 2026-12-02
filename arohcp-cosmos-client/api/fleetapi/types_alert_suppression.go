@@ -25,23 +25,48 @@ import (
 // state (alert processing rules in the regional resource group).
 const ConditionTypeAlertSuppressionRendered = "Rendered"
 
-// AlertRuleCatalogEntry is a top-level document in the Fleet container
-// recording one alert rule discovered on one of the region's Azure Monitor
-// Workspaces. It is the known source of truth the Admin API validates
+// AlertScope is a top-level document in the Fleet container representing one
+// configured AMW scope (e.g. "hcps" or "services") — the regional Azure
+// Monitor Workspace whose alert rules the alert suppression controller
+// catalogs and suppresses. The alert suppression controller is the sole
+// writer: it ensures one document per configured scope.
+//
+// AlertScope is the root of the alert document hierarchy and the partition
+// root for it: the scope's name is the partition key for the scope document
+// itself, its alert rule catalog entries, and their suppression documents
+// (see FleetPartitionKeyDeriver), so everything belonging to one scope
+// co-locates in a single partition.
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+type AlertScope struct {
+	coreapi.CosmosMetadata `json:"cosmosMetadata"`
+
+	// Status contains the observed scope content.
+	Status AlertScopeStatus `json:"status"`
+}
+
+// AlertScopeStatus contains the scope's configuration as observed by the
+// alert suppression controller.
+type AlertScopeStatus struct {
+	// AMWResourceID is the fully qualified resource ID of the regional
+	// Azure Monitor Workspace the scope refers to. Alert rules are
+	// discovered and suppressions rendered against this workspace.
+	// Written by: AlertSuppressionController
+	AMWResourceID string `json:"amwResourceID"`
+}
+
+// AlertRuleCatalogEntry is a document in the Fleet container recording one
+// alert rule discovered on one of the region's Azure Monitor Workspaces. It
+// is the known source of truth the Admin API validates
 // operator-supplied suppressions against, so every suppression is scoped to a
 // single known alert rule. The alert suppression controller is the sole
 // writer: it polls the Prometheus rule groups scoped to each configured
 // workspace and renders the observed alert rules into these documents.
 //
-// The resource name is the encoded join key "<scope>~<alertRuleName>" (see
-// fleetapihelpers.ToAlertRuleCatalogEntryResourceIDString), so catalog
-// entries and suppression rules that refer to the same alert rule share the
-// same document name under their respective resource types. All
-// AlertRuleCatalogEntry documents share
-// a single partition keyed by the provider namespace (see
-// ProviderNamespacePartitionKeyDeriver); the catalog is bounded by the number
-// of alert rules deployed to the region's workspaces, and a single-partition
-// query lists all of them.
+// The document is a child of the AlertScope for its scope, named by the
+// encoded alert rule name, and shares the scope's partition:
+// /providers/Microsoft.RedHatOpenShift/alertScopes/{scope}/alertRuleCatalogEntries/{alert rule name}.
+// The pair (Status.Scope, Status.AlertRuleName) is the join key between the
+// catalog and AlertSuppressionRule documents.
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 type AlertRuleCatalogEntry struct {
 	coreapi.CosmosMetadata `json:"cosmosMetadata"`
@@ -69,7 +94,7 @@ type AlertRuleCatalogEntryStatus struct {
 	AlertRuleName string `json:"alertRuleName"`
 }
 
-// AlertSuppressionRule is a top-level document in the Fleet container holding
+// AlertSuppressionRule is a document in the Fleet container holding
 // operator-declared desired state for the suppression of one alert rule's
 // notifications. Operators declare intent through the Admin API (Geneva
 // Actions invocation path); the Admin API validates the request against the
@@ -82,11 +107,11 @@ type AlertRuleCatalogEntryStatus struct {
 // controller compensates the removed Event Hub flow so their data still
 // reaches kusto downstream.
 //
-// The resource name is the encoded join key "<scope>~<alertRuleName>" (see
-// fleetapihelpers.ToAlertSuppressionRuleResourceIDString). All AlertSuppressionRule documents
-// share a single partition keyed by the provider namespace (see
-// ProviderNamespacePartitionKeyDeriver); active suppressions are few, and a
-// single-partition query lists all of them.
+// The document is a child of the AlertRuleCatalogEntry for its alert rule,
+// with the fixed leaf name AlertSuppressionRuleResourceName ("default"): there
+// is exactly one suppression per alert rule. It shares the alert scope's
+// partition (see FleetPartitionKeyDeriver):
+// /providers/Microsoft.RedHatOpenShift/alertScopes/{scope}/alertRuleCatalogEntries/{alert rule name}/alertSuppressionRules/default.
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 type AlertSuppressionRule struct {
 	coreapi.CosmosMetadata `json:"cosmosMetadata"`

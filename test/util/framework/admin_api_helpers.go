@@ -828,12 +828,12 @@ func (tc *perItOrDescribeTestContext) GetAlertSuppressionRule(ctx context.Contex
 }
 
 // ListAlertSuppressionRules lists alert suppression rules via the admin API.
-func (tc *perItOrDescribeTestContext) ListAlertSuppressionRules(ctx context.Context, expectedStatus int) (AlertSuppressionRuleListResponse, error) {
+func (tc *perItOrDescribeTestContext) ListAlertSuppressionRules(ctx context.Context, scope string, expectedStatus int) (AlertSuppressionRuleListResponse, error) {
 	httpClient, adminAPIAddr, err := tc.NewAdminAPIHTTPClient(ctx)
 	if err != nil {
 		return AlertSuppressionRuleListResponse{}, err
 	}
-	return listAlertSuppressionRulesWithClient(ctx, httpClient, adminAPIAddr, expectedStatus)
+	return listAlertSuppressionRulesWithClient(ctx, httpClient, adminAPIAddr, scope, expectedStatus)
 }
 
 // DeleteAlertSuppressionRule deletes an alert suppression rule via the admin API.
@@ -872,12 +872,12 @@ func getAlertSuppressionRuleWithClient(ctx context.Context, httpClient *http.Cli
 	)
 }
 
-func listAlertSuppressionRulesWithClient(ctx context.Context, httpClient *http.Client, adminAPIAddr string, expectedStatus int) (AlertSuppressionRuleListResponse, error) {
+func listAlertSuppressionRulesWithClient(ctx context.Context, httpClient *http.Client, adminAPIAddr, scope string, expectedStatus int) (AlertSuppressionRuleListResponse, error) {
 	return DoAdminAPIRequest[AlertSuppressionRuleListResponse](
 		ctx,
 		httpClient,
 		http.MethodGet,
-		fmt.Sprintf("%s/admin/v1/alertsuppressionrules", adminAPIAddr),
+		fmt.Sprintf("%s/admin/v1/alertsuppressionrules/%s", adminAPIAddr, scope),
 		expectedStatus,
 		nil,
 	)

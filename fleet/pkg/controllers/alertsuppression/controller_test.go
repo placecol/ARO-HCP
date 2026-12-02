@@ -232,7 +232,7 @@ func suppressionDocument(t *testing.T, name, scope, alertRuleName string, mutate
 
 func suppressionDocName(t *testing.T, scope, alertRuleName string) string {
 	t.Helper()
-	name, err := alertRuleDocumentName(scope, alertRuleName)
+	name, err := alertRuleDocumentKey(scope, alertRuleName)
 	require.NoError(t, err)
 	return name
 }
@@ -267,7 +267,7 @@ func TestReconcileCatalogCreatesEntriesForDiscoveredRules(t *testing.T) {
 	entries := listCatalog(t, controller)
 	require.Len(t, entries, 3)
 
-	entry, err := controller.fleetDBClient.AlertRuleCatalogEntries().Get(t.Context(), "hcps~kubernetes-apps~KubePodNotReady")
+	entry, err := controller.fleetDBClient.AlertRuleCatalogEntries("hcps").Get(t.Context(), "kubernetes-apps~KubePodNotReady")
 	require.NoError(t, err, "catalog entries are keyed by the encoded join key")
 	require.Equal(t, "hcps", entry.Status.Scope)
 	require.Equal(t, "kubernetes-apps/KubePodNotReady", entry.Status.AlertRuleName)
@@ -425,7 +425,7 @@ func TestReconcileSuppressionsOutOfWindowDeletesRules(t *testing.T) {
 	expired.Spec.Start = metav1.Time{Time: mustTime(t, "2026-11-29T00:00:00Z")}
 	expired.Spec.End = metav1.Time{Time: mustTime(t, "2026-11-30T01:00:00Z")}
 	ctx := utils.ContextWithLogger(t.Context(), testr.New(t))
-	_, err := controller.fleetDBClient.AlertSuppressionRules().Replace(ctx, expired, nil)
+	_, err := controller.fleetDBClient.AlertSuppressionRules("hcps", "kubernetes-apps/KubePodNotReady").Replace(ctx, expired, nil)
 	require.NoError(t, err)
 
 	require.NoError(t, controller.reconcileSuppressions(t.Context(), testr.New(t)))

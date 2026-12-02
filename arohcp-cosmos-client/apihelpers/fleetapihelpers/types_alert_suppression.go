@@ -23,6 +23,7 @@ import (
 
 	azcorearm "github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 
+	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/coreapi"
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
 )
 
@@ -32,80 +33,17 @@ var (
 	validAmwScopes = []string{"hcps", "services"}
 )
 
-// AlertDocumentName returns the name portion of the resourceID for both
-// AlertRuleCatalogEntry and AlertSuppressionRule documents.
-func AlertDocumentName(scope, alertRuleName string) (string, error) {
-	if err := validateAlertScope(scope); err != nil {
-		return "", err
-	}
+// alertRuleDocumentName encodes the document (resource) name of an alert
+// rule catalog entry: the alert rule name with every "/" replaced by "~" so
+// it can occupy a single resource ID path segment. The encoding is
+// reversible because validateAlertRuleName rejects "~" inside alert rule
+// names.
+func alertRuleDocumentName(alertRuleName string) (string, error) {
 	if err := validateAlertRuleName(alertRuleName); err != nil {
 		return "", err
 	}
-	return scope + alertDocumentNameSeparator + strings.ReplaceAll(alertRuleName, "/", alertDocumentNameSeparator), nil
+	return strings.ReplaceAll(alertRuleName, "/", alertDocumentNameSeparator), nil
 }
-
-// ToAlertRuleCatalogEntryResourceID constructs the resource ID for an alert
-// rule catalog entry:
-// /providers/Microsoft.RedHatOpenShift/alertRuleCatalogEntries/{scope~alertRuleName}
-func ToAlertRuleCatalogEntryResourceID(scope, alertRuleName string) (*azcorearm.ResourceID, error) {
-	resourceID, err := ToAlertRuleCatalogEntryResourceIDString(scope, alertRuleName)
-	if err != nil {
-		return nil, err
-	}
-	return azcorearm.ParseResourceID(resourceID)
-}
-
-// ToAlertRuleCatalogEntryResourceIDString returns the lowercased resource ID
-// string for an alert rule catalog entry, or an error if the (scope,
-// alertRuleName) pair is not a valid alert document identity.
-func ToAlertRuleCatalogEntryResourceIDString(scope, alertRuleName string) (string, error) {
-	return toAlertDocumentResourceIDString(fleetapi.AlertRuleCatalogEntryResourceType, scope, alertRuleName)
-}
-
-// ToAlertSuppressionRuleResourceID constructs the resource ID for an alert
-// suppression rule:
-// /providers/Microsoft.RedHatOpenShift/alertSuppressionRules/{scope~alert rule name}
-func ToAlertSuppressionRuleResourceID(scope, alertRuleName string) (*azcorearm.ResourceID, error) {
-	resourceID, err := ToAlertSuppressionRuleResourceIDString(scope, alertRuleName)
-	if err != nil {
-		return nil, err
-	}
-	return azcorearm.ParseResourceID(resourceID)
-}
-
-// ToAlertSuppressionRuleResourceIDString returns the lowercased resource ID
-// string for an alert suppression rule, or an error if the (scope,
-// alertRuleName) pair is not a valid alert document identity.
-func ToAlertSuppressionRuleResourceIDString(scope, alertRuleName string) (string, error) {
-	return toAlertDocumentResourceIDString(fleetapi.AlertSuppressionRuleResourceType, scope, alertRuleName)
-}
-
-func toAlertDocumentResourceIDString(resourceType azcorearm.ResourceType, scope, alertRuleName string) (string, error) {
-	name, err := AlertDocumentName(scope, alertRuleName)
-	if err != nil {
-		return "", err
-	}
-	return strings.ToLower(path.Join(
-		"/providers", resourceType.String(), name,
-	)), nil
-}
-
-func parseAlertDocumentName(name string) (scope, alertRuleName string, err error) {
-	scope, encoded, found := strings.Cut(name, alertDocumentNameSeparator)
-	if !found || scope == "" || encoded == "" {
-		return "", "", fmt.Errorf("invalid alert document name %q: expected <scope>%s<alert rule name>",
-			name, alertDocumentNameSeparator)
-	}
-	if err := validateAlertScope(scope); err != nil {
-		return "", "", err
-	}
-	alertRuleName = strings.ReplaceAll(encoded, alertDocumentNameSeparator, "/")
-	if err := validateAlertRuleName(alertRuleName); err != nil {
-		return "", "", err
-	}
-	return scope, alertRuleName, nil
-}
-
 
 func validateAlertScope(scope string) error {
 	if scope == "" {
@@ -118,6 +56,10 @@ func validateAlertScope(scope string) error {
 	return nil
 }
 
+// validateAlertRuleName checks that alertRuleName is a usable Azure Monitor
+// alert rule name: non-empty and free of the document name separator (so the
+// alertRuleDocumentName encoding is reversible). Alert rule names may contain
+// any number of "/" separators.
 func validateAlertRuleName(alertRuleName string) error {
 	if alertRuleName == "" {
 		return errors.New("alert rule name must not be empty")
@@ -128,3 +70,76 @@ func validateAlertRuleName(alertRuleName string) error {
 	return nil
 }
 
+// ToAlertScopeResourceID constructs the resource ID of an alert scope:
+// /providers/Microsoft.RedHatOpenShift/alertScopes/{scope}
+func ToAlertScopeResourceID(scope string) (*azcorearm.ResourceID, error) {
+	resourceID, err := ToAlertScopeResourceIDString(scope)
+	if err != nil {
+		return nil, err
+	}
+	return azcorearm.ParseResourceID(resourceID)
+}
+
+// ToAlertScopeResourceIDString returns the lowercased resource ID string for
+// an alert scope, or an error if the scope is not a valid AMW scope name.
+func ToAlertScopeResourceIDString(scope string) (string, error) {
+	if err := validateAlertScope(scope); err != nil {
+		return "", err
+	}
+	return strings.ToLower(path.Join(
+		"/providers", coreapi.ProviderNamespace, fleetapi.AlertScopeResourceTypeName, scope,
+	)), nil
+}
+
+// ToAlertRuleCatalogEntryResourceID constructs the resource ID for an alert
+// rule catalog entry, a child of the alert scope:
+// /providers/Microsoft.RedHatOpenShift/alertScopes/{scope}/alertRuleCatalogEntries/{alert rule name}
+func ToAlertRuleCatalogEntryResourceID(scope, alertRuleName string) (*azcorearm.ResourceID, error) {
+	resourceID, err := ToAlertRuleCatalogEntryResourceIDString(scope, alertRuleName)
+	if err != nil {
+		return nil, err
+	}
+	return azcorearm.ParseResourceID(resourceID)
+}
+
+// ToAlertRuleCatalogEntryResourceIDString returns the lowercased resource ID
+// string for an alert rule catalog entry, or an error if the (scope,
+// alertRuleName) pair is not a valid alert document identity.
+func ToAlertRuleCatalogEntryResourceIDString(scope, alertRuleName string) (string, error) {
+	name, err := alertRuleDocumentName(alertRuleName)
+	if err != nil {
+		return "", err
+	}
+	scopeID, err := ToAlertScopeResourceIDString(scope)
+	if err != nil {
+		return "", err
+	}
+	return strings.ToLower(path.Join(
+		scopeID, fleetapi.AlertRuleCatalogEntryResourceTypeName, name,
+	)), nil
+}
+
+// ToAlertSuppressionRuleResourceID constructs the resource ID for an alert
+// suppression rule, a child of the alert rule catalog entry with the fixed
+// leaf name (one suppression per alert rule):
+// /providers/Microsoft.RedHatOpenShift/alertScopes/{scope}/alertRuleCatalogEntries/{alert rule name}/alertSuppressionRules/default
+func ToAlertSuppressionRuleResourceID(scope, alertRuleName string) (*azcorearm.ResourceID, error) {
+	resourceID, err := ToAlertSuppressionRuleResourceIDString(scope, alertRuleName)
+	if err != nil {
+		return nil, err
+	}
+	return azcorearm.ParseResourceID(resourceID)
+}
+
+// ToAlertSuppressionRuleResourceIDString returns the lowercased resource ID
+// string for an alert suppression rule, or an error if the (scope,
+// alertRuleName) pair is not a valid alert document identity.
+func ToAlertSuppressionRuleResourceIDString(scope, alertRuleName string) (string, error) {
+	entryID, err := ToAlertRuleCatalogEntryResourceIDString(scope, alertRuleName)
+	if err != nil {
+		return "", err
+	}
+	return strings.ToLower(path.Join(
+		entryID, fleetapi.AlertSuppressionRuleResourceTypeName, fleetapi.AlertSuppressionRuleResourceName,
+	)), nil
+}

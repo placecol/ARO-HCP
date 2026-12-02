@@ -38,6 +38,13 @@ type alertRuleIdentity struct {
 }
 
 func (c *Controller) reconcileCatalog(ctx context.Context, logger logr.Logger) (map[string]alertRuleIdentity, error) {
+	// Ensure the alert scope parent documents exist: every catalog entry and
+	// suppression is nested under its scope's document, and the scope's name
+	// is the partition key for all of them.
+	if err := c.reconcileScopes(ctx, logger); err != nil {
+		return nil, err
+	}
+
 	desired, err := c.discoverAlertRules(ctx, logger)
 	if err != nil {
 		return nil, err
@@ -62,6 +69,21 @@ func (c *Controller) reconcileCatalog(ctx context.Context, logger logr.Logger) (
 	c.recordCatalogMetrics(desired)
 
 	return desired, errors.Join(errs...)
+}
+
+// reconcileScopes ensures one AlertScope document exists per configured
+// scope, carrying the scope's Azure Monitor Workspace resource ID.
+func (c *Controller) reconcileScopes(ctx context.Context, logger logr.Logger) error {
+	var errs []error
+	for _, scope := range c.scopes {
+		if _, err := fleetcosmosstorage.GetOrCreateAlertScope(ctx, c.fleetDBClient, scope.name, scope.amwResourceID); err != nil {
+			errs = append(errs, fmt.Errorf("ensuring alert scope %q: %w", scope.name, err))
+		}
+	}
+	if len(errs) > 0 {
+		logger.Error(errors.Join(errs...), "Failed to ensure alert scope documents")
+	}
+	return errors.Join(errs...)
 }
 
 func (c *Controller) discoverAlertRules(ctx context.Context, logger logr.Logger) (map[string]alertRuleIdentity, error) {
@@ -99,13 +121,13 @@ func (c *Controller) discoverAlertRules(ctx context.Context, logger logr.Logger)
 				continue // a disabled rule cannot fire
 			}
 			alertRuleName := *group.Name + "/" + *rule.Alert
-			name, err := alertRuleDocumentName(scope, alertRuleName)
+			key, err := alertRuleDocumentKey(scope, alertRuleName)
 			if err != nil {
 				logger.Error(err, "Skipping alert rule whose name cannot be encoded as a catalog entry",
 					"scope", scope, "ruleGroup", *group.Name, "alert", *rule.Alert)
 				continue
 			}
-			desired[name] = alertRuleIdentity{scope: scope, alertRuleName: alertRuleName}
+			desired[key] = alertRuleIdentity{scope: scope, alertRuleName: alertRuleName}
 		}
 	}
 	return desired, errors.Join(errs...)
@@ -150,9 +172,9 @@ func (c *Controller) cleanupDisappeared(ctx context.Context, logger logr.Logger,
 	// listed at most once per cleanup pass, and only when there is
 	// something to clean up.
 	disappeared := make(map[string]*fleetapi.AlertRuleCatalogEntry)
-	for name, entry := range existing {
-		if _, ok := desired[name]; !ok {
-			disappeared[name] = entry
+	for key, entry := range existing {
+		if _, ok := desired[key]; !ok {
+			disappeared[key] = entry
 		}
 	}
 	if len(disappeared) == 0 {
@@ -165,7 +187,7 @@ func (c *Controller) cleanupDisappeared(ctx context.Context, logger logr.Logger,
 	}
 
 	var errs []error
-	for name, entry := range disappeared {
+	for key, entry := range disappeared {
 		scope := entry.Status.Scope
 		alertRuleName := entry.Status.AlertRuleName
 		logger.Info("Alert rule disappeared upstream, running cleanup sequence",
@@ -173,18 +195,18 @@ func (c *Controller) cleanupDisappeared(ctx context.Context, logger logr.Logger,
 
 		// 1. Delete the rendered actual state first.
 		if err := c.deleteRenderedRules(ctx, owned, scope, alertRuleName); err != nil {
-			errs = append(errs, fmt.Errorf("deleting rendered rules for %q: %w", name, err))
+			errs = append(errs, fmt.Errorf("deleting rendered rules for %q: %w", key, err))
 			continue
 		}
 		// 2. Delete the desired state that references the alert rule. An
 		// absent document is success, so the sequence is idempotent.
-		if err := c.fleetDBClient.AlertSuppressionRules().Delete(ctx, name); err != nil && !cosmosstorageutils.IsNotFoundError(err) {
-			errs = append(errs, fmt.Errorf("deleting suppression %q: %w", name, utils.TrackError(err)))
+		if err := c.fleetDBClient.AlertSuppressionRules(scope, alertRuleName).Delete(ctx, fleetapi.AlertSuppressionRuleResourceName); err != nil && !cosmosstorageutils.IsNotFoundError(err) {
+			errs = append(errs, fmt.Errorf("deleting suppression %q: %w", key, utils.TrackError(err)))
 			continue
 		}
 		// 3. Remove the catalog entry.
-		if err := c.fleetDBClient.AlertRuleCatalogEntries().Delete(ctx, name); err != nil {
-			errs = append(errs, fmt.Errorf("deleting catalog entry %q: %w", name, err))
+		if err := c.fleetDBClient.AlertRuleCatalogEntries(scope).Delete(ctx, entry.ResourceID.Name); err != nil {
+			errs = append(errs, fmt.Errorf("deleting catalog entry %q: %w", key, err))
 		}
 	}
 	return errors.Join(errs...)
@@ -213,11 +235,13 @@ func (c *Controller) deleteRenderedRules(ctx context.Context, owned map[string]a
 	return errors.Join(errs...)
 }
 
-// listCatalogEntries lists the alert rule catalog from CosmosDB, keyed by
-// the lowercased document name.
+// listCatalogEntries lists the alert rule catalog from CosmosDB, keyed by the
+// lowercased catalog entry resource ID (unique across scopes). Catalog
+// entries are partitioned by their alert scope's name, so this is a
+// cross-partition query.
 func (c *Controller) listCatalogEntries(ctx context.Context) (map[string]*fleetapi.AlertRuleCatalogEntry, error) {
 	entries := make(map[string]*fleetapi.AlertRuleCatalogEntry)
-	iterator, err := c.fleetDBClient.AlertRuleCatalogEntries().List(ctx, nil)
+	iterator, err := c.fleetDBClient.GlobalListers().AlertRuleCatalogEntries().List(ctx, nil)
 	if err != nil {
 		return nil, utils.TrackError(err)
 	}
@@ -225,7 +249,7 @@ func (c *Controller) listCatalogEntries(ctx context.Context) (map[string]*fleeta
 		if entry == nil || entry.ResourceID == nil {
 			continue
 		}
-		entries[entry.ResourceID.Name] = entry
+		entries[entry.ResourceID.String()] = entry
 	}
 	if err := iterator.GetError(); err != nil {
 		return nil, utils.TrackError(err)
@@ -233,17 +257,19 @@ func (c *Controller) listCatalogEntries(ctx context.Context) (map[string]*fleeta
 	return entries, nil
 }
 
-// alertRuleDocumentName returns the lowercased document resource name shared
-// by the catalog entry and the suppression rule for a (scope, alertRuleName)
-// pair. Document names are lowercased by the storage layer, so all joins use
-// the lowercased form. Invalid identities (bad scope or alert rule name) are
-// rejected by the fleetapihelpers resource ID helpers.
-func alertRuleDocumentName(scope, alertRuleName string) (string, error) {
+// alertRuleDocumentKey returns the join key shared by the desired catalog
+// set, the stored catalog entries, and the suppressions for a (scope,
+// alertRuleName) pair: the lowercased catalog entry resource ID. Stored
+// documents carry the same value — entries key themselves by their own
+// resource ID and suppressions by their parent (catalog entry) resource ID —
+// so all joins use one form. Invalid identities (bad scope or alert rule
+// name) are rejected by the fleetapihelpers resource ID helpers.
+func alertRuleDocumentKey(scope, alertRuleName string) (string, error) {
 	resourceID, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceID(scope, alertRuleName)
 	if err != nil {
 		return "", err
 	}
-	return resourceID.Name, nil
+	return resourceID.String(), nil
 }
 
 func (c *Controller) recordCatalogMetrics(desired map[string]alertRuleIdentity) {

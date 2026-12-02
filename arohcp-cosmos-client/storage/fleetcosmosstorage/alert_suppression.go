@@ -23,24 +23,40 @@ import (
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/metadataapi"
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/apihelpers/fleetapihelpers"
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/storage/cosmosstorageutils"
-	"github.com/Azure/ARO-HCP/internal/utils"
+	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/utils"
 )
 
-// alertDocumentPartitionKey is the partition key shared by every
-// AlertRuleCatalogEntry and AlertSuppressionRule document: the lowercased ARO
-// provider namespace (see cosmosstorageutils.ProviderNamespacePartitionKeyDeriver).
-func alertDocumentPartitionKey() string {
-	return strings.ToLower(coreapi.ProviderNamespace)
+// alertDocumentPartitionKey returns the partition key shared by an alert
+// scope and everything nested under it: the lowercased scope name (see
+// FleetPartitionKeyDeriver, which derives the same value from the resource
+// hierarchy).
+func alertDocumentPartitionKey(scope string) string {
+	return strings.ToLower(scope)
+}
+
+// NewAlertScope builds a fresh, metadata-complete alert scope document for
+// the given scope. The caller fills in any content before creating the
+// document.
+func NewAlertScope(scope, amwResourceID string) *fleetapi.AlertScope {
+	return &fleetapi.AlertScope{
+		CosmosMetadata: coreapi.CosmosMetadata{
+			ResourceID:   metadataapi.Must(fleetapihelpers.ToAlertScopeResourceID(scope)),
+			PartitionKey: alertDocumentPartitionKey(scope),
+		},
+		Status: fleetapi.AlertScopeStatus{
+			AMWResourceID: amwResourceID,
+		},
+	}
 }
 
 // NewAlertRuleCatalogEntry builds a fresh, metadata-complete catalog entry
-// document for the given scope and alert rule name. The caller fills in any
-// content before creating the document.
+// document for the given scope and alert rule name, nested under the scope's
+// document. The caller fills in any content before creating the document.
 func NewAlertRuleCatalogEntry(scope, alertRuleName string) *fleetapi.AlertRuleCatalogEntry {
 	return &fleetapi.AlertRuleCatalogEntry{
 		CosmosMetadata: coreapi.CosmosMetadata{
 			ResourceID:   metadataapi.Must(fleetapihelpers.ToAlertRuleCatalogEntryResourceID(scope, alertRuleName)),
-			PartitionKey: alertDocumentPartitionKey(),
+			PartitionKey: alertDocumentPartitionKey(scope),
 		},
 		Status: fleetapi.AlertRuleCatalogEntryStatus{
 			Scope:         scope,
@@ -50,13 +66,14 @@ func NewAlertRuleCatalogEntry(scope, alertRuleName string) *fleetapi.AlertRuleCa
 }
 
 // NewAlertSuppressionRule builds a fresh, metadata-complete suppression
-// desired-state document for the given scope and alert rule name. The caller
+// desired-state document for the given scope and alert rule name, nested
+// under the alert rule's catalog entry with the fixed leaf name. The caller
 // fills in the spec before creating the document.
 func NewAlertSuppressionRule(scope, alertRuleName string) *fleetapi.AlertSuppressionRule {
 	return &fleetapi.AlertSuppressionRule{
 		CosmosMetadata: coreapi.CosmosMetadata{
 			ResourceID:   metadataapi.Must(fleetapihelpers.ToAlertSuppressionRuleResourceID(scope, alertRuleName)),
-			PartitionKey: alertDocumentPartitionKey(),
+			PartitionKey: alertDocumentPartitionKey(scope),
 		},
 		Spec: fleetapi.AlertSuppressionRuleSpec{
 			Scope:         scope,
@@ -72,15 +89,14 @@ func NewAlertSuppressionRule(scope, alertRuleName string) *fleetapi.AlertSuppres
 func GetOrCreateAlertRuleCatalogEntry(
 	ctx context.Context, fleetDBClient FleetDBClient, scope, alertRuleName string,
 ) (*fleetapi.AlertRuleCatalogEntry, error) {
-	crud := fleetDBClient.AlertRuleCatalogEntries()
+	crud := fleetDBClient.AlertRuleCatalogEntries(scope)
 
-	resourceID, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceID(scope, alertRuleName)
+	name, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceID(scope, alertRuleName)
 	if err != nil {
 		return nil, utils.TrackError(err)
 	}
-	name := resourceID.Name
 
-	existing, err := crud.Get(ctx, name)
+	existing, err := crud.Get(ctx, name.Name)
 	switch {
 	case err == nil:
 		return existing, nil
@@ -100,9 +116,49 @@ func GetOrCreateAlertRuleCatalogEntry(
 		return nil, utils.TrackError(err)
 	}
 
-	entry, err = crud.Get(ctx, name)
+	entry, err = crud.Get(ctx, name.Name)
 	if err != nil {
 		return nil, utils.TrackError(err)
 	}
 	return entry, nil
+}
+
+// GetOrCreateAlertScope gets the alert scope document for the given scope,
+// creating it if it does not exist yet. An existing document is returned
+// as-is; the controller refreshes stale content through its normal reconcile.
+func GetOrCreateAlertScope(
+	ctx context.Context, fleetDBClient FleetDBClient, scope, amwResourceID string,
+) (*fleetapi.AlertScope, error) {
+	crud := fleetDBClient.AlertScopes()
+
+	scopeResourceID, err := fleetapihelpers.ToAlertScopeResourceID(scope)
+	if err != nil {
+		return nil, utils.TrackError(err)
+	}
+
+	existing, err := crud.Get(ctx, scopeResourceID.Name)
+	switch {
+	case err == nil:
+		return existing, nil
+	case cosmosstorageutils.IsNotFoundError(err):
+		// fall through
+	default:
+		return nil, utils.TrackError(err)
+	}
+
+	scopeDoc, err := crud.Create(ctx, NewAlertScope(scope, amwResourceID), nil)
+	switch {
+	case err == nil:
+		return scopeDoc, nil
+	case cosmosstorageutils.IsConflictError(err):
+		// fall through — another writer won the race
+	default:
+		return nil, utils.TrackError(err)
+	}
+
+	scopeDoc, err = crud.Get(ctx, scopeResourceID.Name)
+	if err != nil {
+		return nil, utils.TrackError(err)
+	}
+	return scopeDoc, nil
 }

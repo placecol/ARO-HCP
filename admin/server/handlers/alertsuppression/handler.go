@@ -120,7 +120,15 @@ type AlertSuppressionRulePutRequest struct {
 func (h *AlertSuppressionRuleListHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) error {
 	ctx := request.Context()
 
-	iterator, err := h.fleetDBClient.AlertSuppressionRules().List(ctx, nil)
+	scope := request.PathValue("scope")
+	if _, err := fleetapihelpers.ToAlertScopeResourceIDString(scope); err != nil {
+		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
+			"invalid alert suppression scope %q: %v", scope, err)
+	}
+
+	// The route is scoped, so the list is a single-partition query over the
+	// scope's suppressions.
+	iterator, err := h.fleetDBClient.AlertSuppressionRulesInScope(scope).List(ctx, nil)
 	if err != nil {
 		return utils.TrackError(err)
 	}
@@ -134,7 +142,7 @@ func (h *AlertSuppressionRuleListHandler) ServeHTTP(w http.ResponseWriter, reque
 		return utils.TrackError(err)
 	}
 	slices.SortFunc(suppressions, func(a, b *fleetapi.AlertSuppressionRule) int {
-		return strings.Compare(a.ResourceID.Name, b.ResourceID.Name)
+		return strings.Compare(a.Spec.AlertRuleName, b.Spec.AlertRuleName)
 	})
 
 	response := AlertSuppressionRuleListResponse{Value: make([]AlertSuppressionRuleSummary, 0, len(suppressions))}
@@ -148,15 +156,13 @@ func (h *AlertSuppressionRuleListHandler) ServeHTTP(w http.ResponseWriter, reque
 
 func (h *AlertSuppressionRuleGetHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) error {
 	ctx := request.Context()
-	scope := request.PathValue("scope")
-	alertRuleName := request.PathValue("alertRuleName")
-	name, err := fleetapihelpers.AlertDocumentName(scope, alertRuleName)
+
+	scope, alertRuleName, err := alertDocumentIdentity(request)
 	if err != nil {
-		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
-			"invalid suppression identity %v/%v: %v", scope, alertRuleName, err)
+		return err
 	}
 
-	suppression, err := h.fleetDBClient.AlertSuppressionRules().Get(ctx, name)
+	suppression, err := h.fleetDBClient.AlertSuppressionRules(scope, alertRuleName).Get(ctx, fleetapi.AlertSuppressionRuleResourceName)
 	if err != nil {
 		if cosmosstorageutils.IsNotFoundError(err) {
 			return coreapi.NewCloudError(http.StatusNotFound, coreapi.CloudErrorCodeNotFound, "",
@@ -171,14 +177,17 @@ func (h *AlertSuppressionRuleGetHandler) ServeHTTP(w http.ResponseWriter, reques
 
 func (h *AlertSuppressionRulePutHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) error {
 	ctx := request.Context()
-	scope := request.PathValue("scope")
-	alertRuleName := request.PathValue("alertRuleName")
-	name, err := fleetapihelpers.AlertDocumentName(scope, alertRuleName)
+
+	scope, alertRuleName, err := alertDocumentIdentity(request)
+	if err != nil {
+		return err
+	}
+	entryResourceID, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceID(scope, alertRuleName)
 	if err != nil {
 		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
 			"invalid suppression identity %v/%v: %v", scope, alertRuleName, err)
 	}
-	catalogEntry, err := h.fleetDBClient.AlertRuleCatalogEntries().Get(ctx, name)
+	catalogEntry, err := h.fleetDBClient.AlertRuleCatalogEntries(scope).Get(ctx, entryResourceID.Name)
 	if err != nil {
 		if cosmosstorageutils.IsNotFoundError(err) {
 			return coreapi.NewCloudError(http.StatusNotFound, coreapi.CloudErrorCodeInvalidRequestContent, "",
@@ -201,16 +210,17 @@ func (h *AlertSuppressionRulePutHandler) ServeHTTP(w http.ResponseWriter, reques
 		return err
 	}
 
-	existing, err := h.fleetDBClient.AlertSuppressionRules().Get(ctx, name)
+	suppressionCRUD := h.fleetDBClient.AlertSuppressionRules(scope, alertRuleName)
+	existing, err := suppressionCRUD.Get(ctx, fleetapi.AlertSuppressionRuleResourceName)
 	switch {
 	case err == nil:
 		updated := existing.DeepCopy()
 		setSpec(updated, scope, alertRuleName, body)
-		suppression, err := h.fleetDBClient.AlertSuppressionRules().Replace(ctx, updated, nil)
+		suppression, err := suppressionCRUD.Replace(ctx, updated, nil)
 		if err != nil {
 			if cosmosstorageutils.IsPreconditionFailedError(err) || cosmosstorageutils.IsConflictError(err) {
 				return coreapi.NewCloudError(http.StatusConflict, coreapi.CloudErrorCodeConflict, "",
-					"concurrent modification of suppression %q, retry the operation", name)
+					"concurrent modification of suppression %v/%v, retry the operation", scope, alertRuleName)
 			}
 			return utils.TrackError(fmt.Errorf("failed to update suppression: %w", err))
 		}
@@ -219,7 +229,7 @@ func (h *AlertSuppressionRulePutHandler) ServeHTTP(w http.ResponseWriter, reques
 	case cosmosstorageutils.IsNotFoundError(err):
 		created := fleetcosmosstorage.NewAlertSuppressionRule(scope, alertRuleName)
 		setSpec(created, scope, alertRuleName, body)
-		suppression, err := h.fleetDBClient.AlertSuppressionRules().Create(ctx, created, nil)
+		suppression, err := suppressionCRUD.Create(ctx, created, nil)
 		if err != nil {
 			if cosmosstorageutils.IsConflictError(err) {
 				return coreapi.NewCloudError(http.StatusConflict, coreapi.CloudErrorCodeConflict, "",
@@ -239,15 +249,13 @@ func (h *AlertSuppressionRulePutHandler) ServeHTTP(w http.ResponseWriter, reques
 
 func (h *AlertSuppressionRuleDeleteHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) error {
 	ctx := request.Context()
-	scope := request.PathValue("scope")
-	alertRuleName := request.PathValue("alertRuleName")
-	name, err := fleetapihelpers.AlertDocumentName(scope, alertRuleName)
+
+	scope, alertRuleName, err := alertDocumentIdentity(request)
 	if err != nil {
-		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
-			"invalid suppression identity %v/%v: %v", scope, alertRuleName, err)
+		return err
 	}
 
-	if err := h.fleetDBClient.AlertSuppressionRules().Delete(ctx, name); err != nil && !cosmosstorageutils.IsNotFoundError(err) {
+	if err := h.fleetDBClient.AlertSuppressionRules(scope, alertRuleName).Delete(ctx, fleetapi.AlertSuppressionRuleResourceName); err != nil && !cosmosstorageutils.IsNotFoundError(err) {
 		return utils.TrackError(err)
 	}
 
@@ -343,4 +351,17 @@ func summarizeSuppression(suppression *fleetapi.AlertSuppressionRule) AlertSuppr
 		Conditions:    suppression.Status.Conditions,
 	}
 	return summary
+}
+
+// alertDocumentIdentity resolves and validates the request's (scope,
+// alertRuleName) path values via the fleetapihelpers resource ID helpers,
+// which reject unknown scopes and alert rule names that cannot be encoded.
+func alertDocumentIdentity(request *http.Request) (scope, alertRuleName string, err error) {
+	scope = request.PathValue("scope")
+	alertRuleName = request.PathValue("alertRuleName")
+	if _, err := fleetapihelpers.ToAlertSuppressionRuleResourceIDString(scope, alertRuleName); err != nil {
+		return "", "", coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
+			"invalid suppression identity %v/%v: %v", scope, alertRuleName, err)
+	}
+	return scope, alertRuleName, nil
 }

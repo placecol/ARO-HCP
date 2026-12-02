@@ -38,9 +38,6 @@ import (
 )
 
 const (
-	// testName is the canonical lowercased document name (the storage layer
-	// lowercases resource names).
-	testName = "hcps~kubernetes-apps~kubepodnotready"
 	// testAlertRuleNoSeparator / testAlertRuleMultiSeparator cover alert
 	// rule names with zero and multiple "/" separators.
 	testScope                 = "hcps"
@@ -298,7 +295,7 @@ func seedSuppression(t *testing.T, mockDB *fleetcosmosstoragetesting.MockFleetDB
 	doc.Spec.Reason = "original"
 	doc.Spec.Start = metav1.Time{Time: time.Now().UTC()}
 	doc.Spec.End = metav1.Time{Time: time.Now().UTC().Add(time.Hour)}
-	created, err := mockDB.AlertSuppressionRules().Create(ctx, doc, nil)
+	created, err := mockDB.AlertSuppressionRules(testScope, testAlertRule).Create(ctx, doc, nil)
 	require.NoError(t, err)
 	return created
 }
@@ -316,7 +313,7 @@ func TestAlertSuppressionRulePutHandlerResetsRenderStatus(t *testing.T) {
 		Status: metav1.ConditionTrue,
 		Reason: "Rendered",
 	}}
-	_, err := mockDB.AlertSuppressionRules().Replace(utils.ContextWithLogger(t.Context(), testr.New(t)), updated, nil)
+	_, err := mockDB.AlertSuppressionRules(testScope, testAlertRule).Replace(utils.ContextWithLogger(t.Context(), testr.New(t)), updated, nil)
 	require.NoError(t, err)
 
 	body := validPutBody()
@@ -331,7 +328,7 @@ func TestAlertSuppressionRulePutHandlerResetsRenderStatus(t *testing.T) {
 	require.NoError(t, handler.ServeHTTP(recorder, req))
 	require.Equal(t, http.StatusOK, recorder.Code)
 
-	stored, err := mockDB.AlertSuppressionRules().Get(utils.ContextWithLogger(t.Context(), testr.New(t)), testName)
+	stored, err := mockDB.AlertSuppressionRules(testScope, testAlertRule).Get(utils.ContextWithLogger(t.Context(), testr.New(t)), fleetapi.AlertSuppressionRuleResourceName)
 	require.NoError(t, err)
 	require.Empty(t, stored.Status.Conditions, "a new declaration invalidates the previous render status")
 	require.Equal(t, "ARO-1234", stored.Spec.Jira)
@@ -403,7 +400,8 @@ func TestAlertSuppressionRuleListHandler(t *testing.T) {
 	handler := NewAlertSuppressionRuleListHandler(mockDB)
 	seedSuppression(t, mockDB)
 
-	req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertsuppressionrules", nil)
+	req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertsuppressionrules/"+testScope, nil)
+	req.SetPathValue("scope", testScope)
 	req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
 	recorder := httptest.NewRecorder()
 
@@ -413,6 +411,24 @@ func TestAlertSuppressionRuleListHandler(t *testing.T) {
 	var response AlertSuppressionRuleListResponse
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 	require.Len(t, response.Value, 1)
+}
+
+func TestAlertSuppressionRuleListHandlerRejectsUnknownScope(t *testing.T) {
+	t.Parallel()
+
+	handler := NewAlertSuppressionRuleListHandler(newTestDB(t, true))
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertsuppressionrules/unknown", nil)
+	req.SetPathValue("scope", "unknown")
+	req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
+	recorder := httptest.NewRecorder()
+
+	handlerErr := handler.ServeHTTP(recorder, req)
+	require.Error(t, handlerErr)
+	var cloudErr *coreapi.CloudError
+	require.True(t, errors.As(handlerErr, &cloudErr), "expected CloudError but got %T: %v", handlerErr, handlerErr)
+	require.Equal(t, coreapi.CloudErrorCodeInvalidRequestContent, cloudErr.Code)
+	require.Contains(t, cloudErr.Message, "must one of")
 }
 
 func TestAlertSuppressionRuleDeleteHandler(t *testing.T) {
@@ -433,7 +449,7 @@ func TestAlertSuppressionRuleDeleteHandler(t *testing.T) {
 		require.NoError(t, handler.ServeHTTP(recorder, req))
 		require.Equal(t, http.StatusNoContent, recorder.Code)
 
-		_, err := mockDB.AlertSuppressionRules().Get(utils.ContextWithLogger(t.Context(), testr.New(t)), testName)
+		_, err := mockDB.AlertSuppressionRules(testScope, testAlertRule).Get(utils.ContextWithLogger(t.Context(), testr.New(t)), fleetapi.AlertSuppressionRuleResourceName)
 		require.Error(t, err, "the desired state is deleted; the controller clears the rendered actual state")
 	})
 

@@ -55,17 +55,17 @@ func (c *Controller) reconcileSuppressions(ctx context.Context, logger logr.Logg
 
 	// Compute the desired actual state and per-suppression eligibility.
 	desired := make(map[string]armalertprocessingrules.AlertProcessingRule)
-	ruleOwner := make(map[string]string) // APR name -> owning suppression document name
+	ruleOwner := make(map[string]string) // APR name -> owning suppression key
 	decisions := make(map[string]*renderDecision)
-	for name, suppression := range suppressions {
+	for key, suppression := range suppressions {
 		decision := &renderDecision{
 			inWindow:  IsInWindow(now, suppression.Spec.Start.Time, suppression.Spec.End.Time),
 			cataloged: false,
 		}
-		if catalogName, err := alertRuleDocumentName(suppression.Spec.Scope, suppression.Spec.AlertRuleName); err == nil {
-			_, decision.cataloged = catalog[catalogName]
+		if catalogKey, err := alertRuleDocumentKey(suppression.Spec.Scope, suppression.Spec.AlertRuleName); err == nil {
+			_, decision.cataloged = catalog[catalogKey]
 		}
-		decisions[name] = decision
+		decisions[key] = decision
 
 		if !decision.inWindow || !decision.cataloged {
 			continue
@@ -78,7 +78,7 @@ func (c *Controller) reconcileSuppressions(ctx context.Context, logger logr.Logg
 		decision.render = true
 		for aprName, rule := range DesiredAPRRules(suppression, amwResourceID) {
 			desired[aprName] = rule
-			ruleOwner[aprName] = name
+			ruleOwner[aprName] = key
 		}
 	}
 
@@ -122,13 +122,13 @@ func (c *Controller) reconcileSuppressions(ctx context.Context, logger logr.Logg
 	stuckRules.WithLabelValues(Mechanism, c.subscription).Set(float64(stuck))
 
 	// Attribute convergence back to each suppression that wanted rules.
-	for name, decision := range decisions {
+	for key, decision := range decisions {
 		if !decision.render {
 			continue
 		}
 		decision.rendered = true
 		for aprName, owner := range ruleOwner {
-			if owner == name && !converged[aprName] {
+			if owner == key && !converged[aprName] {
 				decision.rendered = false
 				break
 			}
@@ -137,9 +137,9 @@ func (c *Controller) reconcileSuppressions(ctx context.Context, logger logr.Logg
 
 	// Report per-suppression rendering status and activity metrics.
 	c.updateActiveSuppressions(suppressions, decisions)
-	for name, suppression := range suppressions {
-		if err := c.updateRenderedCondition(ctx, suppression, decisions[name]); err != nil {
-			errs = append(errs, fmt.Errorf("updating status of suppression %q: %w", name, err))
+	for key, suppression := range suppressions {
+		if err := c.updateRenderedCondition(ctx, suppression, decisions[key]); err != nil {
+			errs = append(errs, fmt.Errorf("updating status of suppression %q: %w", key, err))
 		}
 	}
 
@@ -174,18 +174,21 @@ func (c *Controller) amwForScope(scope string) string {
 }
 
 // listSuppressions lists all AlertSuppressionRule desired-state documents,
-// keyed by the lowercased document name.
+// keyed by the lowercased resource ID of each suppression's parent (its
+// alert rule catalog entry) — the same key form the catalog uses, so the two
+// sets join directly. Suppressions are partitioned by their alert scope's
+// name, so this is a cross-partition query.
 func (c *Controller) listSuppressions(ctx context.Context) (map[string]*fleetapi.AlertSuppressionRule, error) {
 	suppressions := make(map[string]*fleetapi.AlertSuppressionRule)
-	iterator, err := c.fleetDBClient.AlertSuppressionRules().List(ctx, nil)
+	iterator, err := c.fleetDBClient.GlobalListers().AlertSuppressionRules().List(ctx, nil)
 	if err != nil {
 		return nil, utils.TrackError(err)
 	}
 	for _, suppression := range iterator.Items(ctx) {
-		if suppression == nil || suppression.ResourceID == nil {
+		if suppression == nil || suppression.ResourceID == nil || suppression.ResourceID.Parent == nil {
 			continue
 		}
-		suppressions[suppression.ResourceID.Name] = suppression
+		suppressions[suppression.ResourceID.Parent.String()] = suppression
 	}
 	if err := iterator.GetError(); err != nil {
 		return nil, utils.TrackError(err)
@@ -249,7 +252,7 @@ func (c *Controller) updateRenderedCondition(
 	if !controllerutils.NeedsUpdate(suppression, updated) {
 		return nil
 	}
-	if _, err := c.fleetDBClient.AlertSuppressionRules().Replace(ctx, updated, nil); err != nil {
+	if _, err := c.fleetDBClient.AlertSuppressionRules(suppression.Spec.Scope, suppression.Spec.AlertRuleName).Replace(ctx, updated, nil); err != nil {
 		return utils.TrackError(err)
 	}
 	return nil

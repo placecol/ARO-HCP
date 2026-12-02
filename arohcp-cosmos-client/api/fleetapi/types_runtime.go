@@ -196,6 +196,8 @@ var (
 	_ metav1.ObjectMetaAccessor = &AlertRuleCatalogEntry{}
 	_ runtime.Object            = &AlertSuppressionRule{}
 	_ metav1.ObjectMetaAccessor = &AlertSuppressionRule{}
+	_ runtime.Object            = &AlertScope{}
+	_ metav1.ObjectMetaAccessor = &AlertScope{}
 )
 
 func (o *AlertRuleCatalogEntry) GetObjectKind() schema.ObjectKind { return schema.EmptyObjectKind }
@@ -209,6 +211,15 @@ func (o *AlertRuleCatalogEntry) GetObjectMeta() metav1.Object {
 
 func (o *AlertSuppressionRule) GetObjectKind() schema.ObjectKind { return schema.EmptyObjectKind }
 func (o *AlertSuppressionRule) GetObjectMeta() metav1.Object {
+	om := &metav1.ObjectMeta{ResourceVersion: strconv.FormatInt(o.InstanceVersion, 10)}
+	if o.ResourceID != nil {
+		om.Name = strings.ToLower(o.ResourceID.String())
+	}
+	return om
+}
+
+func (o *AlertScope) GetObjectKind() schema.ObjectKind { return schema.EmptyObjectKind }
+func (o *AlertScope) GetObjectMeta() metav1.Object {
 	om := &metav1.ObjectMeta{ResourceVersion: strconv.FormatInt(o.InstanceVersion, 10)}
 	if o.ResourceID != nil {
 		om.Name = strings.ToLower(o.ResourceID.String())

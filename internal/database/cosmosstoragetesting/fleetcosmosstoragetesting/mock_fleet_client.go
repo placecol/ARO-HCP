@@ -145,13 +145,19 @@ func (m *MockFleetDBClient) addControlPlaneVersionRollout(ctx context.Context, r
 }
 
 func (m *MockFleetDBClient) addAlertRuleCatalogEntry(ctx context.Context, entry *fleetapi.AlertRuleCatalogEntry) error {
-	crud := m.AlertRuleCatalogEntries()
+	if entry.Status.Scope == "" {
+		return fmt.Errorf("alert rule catalog entry has empty scope")
+	}
+	crud := m.AlertRuleCatalogEntries(entry.Status.Scope)
 	_, err := crud.Create(ctx, entry, nil)
 	return err
 }
 
 func (m *MockFleetDBClient) addAlertSuppressionRule(ctx context.Context, suppression *fleetapi.AlertSuppressionRule) error {
-	crud := m.AlertSuppressionRules()
+	if suppression.Spec.Scope == "" || suppression.Spec.AlertRuleName == "" {
+		return fmt.Errorf("alert suppression rule has empty scope or alert rule name")
+	}
+	crud := m.AlertSuppressionRules(suppression.Spec.Scope, suppression.Spec.AlertRuleName)
 	_, err := crud.Create(ctx, suppression, nil)
 	return err
 }
@@ -315,15 +321,41 @@ func (m *MockFleetDBClient) ControlPlaneVersionRollouts() cosmosstorageutils.Val
 	)
 }
 
-func (m *MockFleetDBClient) AlertRuleCatalogEntries() cosmosstorageutils.ResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry] {
-	return newMockFleetResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry, cosmosstorageutils.GenericDocument[fleetapi.AlertRuleCatalogEntry]](
-		m, nil, fleetapi.AlertRuleCatalogEntryResourceType,
+func (m *MockFleetDBClient) AlertScopes() cosmosstorageutils.ResourceCRUD[fleetapi.AlertScope, *fleetapi.AlertScope] {
+	return newMockFleetResourceCRUD[fleetapi.AlertScope, *fleetapi.AlertScope, cosmosstorageutils.GenericDocument[fleetapi.AlertScope]](
+		m, nil, fleetapi.AlertScopeResourceType,
 	)
 }
 
-func (m *MockFleetDBClient) AlertSuppressionRules() cosmosstorageutils.ResourceCRUD[fleetapi.AlertSuppressionRule, *fleetapi.AlertSuppressionRule] {
+func (m *MockFleetDBClient) AlertRuleCatalogEntries(scope string) cosmosstorageutils.ResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry] {
+	parentResourceID, err := fleetapihelpers.ToAlertScopeResourceID(scope)
+	if err != nil {
+		panic(fmt.Sprintf("invalid alert scope %q: %v", scope, err))
+	}
+	return newMockFleetResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry, cosmosstorageutils.GenericDocument[fleetapi.AlertRuleCatalogEntry]](
+		m, parentResourceID, fleetapi.AlertRuleCatalogEntryResourceType,
+	)
+}
+
+func (m *MockFleetDBClient) AlertSuppressionRules(scope, alertRuleName string) cosmosstorageutils.ResourceCRUD[fleetapi.AlertSuppressionRule, *fleetapi.AlertSuppressionRule] {
+	parentResourceID, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceID(scope, alertRuleName)
+	if err != nil {
+		panic(fmt.Sprintf("invalid alert document identity %q/%q: %v", scope, alertRuleName, err))
+	}
 	return newMockFleetResourceCRUD[fleetapi.AlertSuppressionRule, *fleetapi.AlertSuppressionRule, cosmosstorageutils.GenericDocument[fleetapi.AlertSuppressionRule]](
-		m, nil, fleetapi.AlertSuppressionRuleResourceType,
+		m, parentResourceID, fleetapi.AlertSuppressionRuleResourceType,
+	)
+}
+
+func (m *MockFleetDBClient) AlertSuppressionRulesInScope(scope string) cosmosstorageutils.GlobalLister[fleetapi.AlertSuppressionRule] {
+	if _, err := fleetapihelpers.ToAlertScopeResourceID(scope); err != nil {
+		panic(fmt.Sprintf("invalid alert scope %q: %v", scope, err))
+	}
+	// The in-memory store is not partitioned, so the mock lister filters by
+	// resource type only.
+	return corecosmosstoragetesting.NewMockGlobalLister[fleetapi.AlertSuppressionRule, cosmosstorageutils.GenericDocument[fleetapi.AlertSuppressionRule]](
+		m,
+		[]azcorearm.ResourceType{fleetapi.AlertSuppressionRuleResourceType},
 	)
 }
 
@@ -428,5 +460,19 @@ func (g *mockFleetGlobalListers) HCPResourceRequirements() cosmosstorageutils.Gl
 	return corecosmosstoragetesting.NewMockGlobalLister[fleetapi.HCPResourceRequirements, cosmosstorageutils.GenericDocument[fleetapi.HCPResourceRequirements]](
 		g.client,
 		[]azcorearm.ResourceType{fleetapi.HCPResourceRequirementsResourceType},
+	)
+}
+
+func (g *mockFleetGlobalListers) AlertRuleCatalogEntries() cosmosstorageutils.GlobalLister[fleetapi.AlertRuleCatalogEntry] {
+	return corecosmosstoragetesting.NewMockGlobalLister[fleetapi.AlertRuleCatalogEntry, cosmosstorageutils.GenericDocument[fleetapi.AlertRuleCatalogEntry]](
+		g.client,
+		[]azcorearm.ResourceType{fleetapi.AlertRuleCatalogEntryResourceType},
+	)
+}
+
+func (g *mockFleetGlobalListers) AlertSuppressionRules() cosmosstorageutils.GlobalLister[fleetapi.AlertSuppressionRule] {
+	return corecosmosstoragetesting.NewMockGlobalLister[fleetapi.AlertSuppressionRule, cosmosstorageutils.GenericDocument[fleetapi.AlertSuppressionRule]](
+		g.client,
+		[]azcorearm.ResourceType{fleetapi.AlertSuppressionRuleResourceType},
 	)
 }

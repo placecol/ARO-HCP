@@ -179,7 +179,7 @@ func NewAdminAPI(
 	// suppression mechanism by that controller. These routes need only the
 	// fleet CosmosDB client — the Admin API holds no Azure or ICM
 	// suppression permission.
-	middlewareMux.Handle("GET /admin/v1/alertsuppressionrules",
+	middlewareMux.Handle("GET /admin/v1/alertsuppressionrules/{scope}",
 		errorutils.ReportError(alertsuppression.NewAlertSuppressionRuleListHandler(fleetDBClient).ServeHTTP))
 	middlewareMux.Handle("GET /admin/v1/alertsuppressionrules/{scope}/{alertRuleName...}",
 		errorutils.ReportError(alertsuppression.NewAlertSuppressionRuleGetHandler(fleetDBClient).ServeHTTP))
