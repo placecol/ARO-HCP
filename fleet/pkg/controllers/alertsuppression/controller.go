@@ -374,7 +374,9 @@ func (c *Controller) syncOnce(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// runTask runs one reconcile task, recording its outcome and latency.
+// runTask runs one reconcile task, recording its outcome, latency, and on
+// failure the error class (see errorClass) so dashboards and alerts can
+// distinguish failure modes without reading logs.
 func (c *Controller) runTask(task string, fn func() error) error {
 	start := c.clock.Now()
 	err := fn()
@@ -382,6 +384,7 @@ func (c *Controller) runTask(task string, fn func() error) error {
 	outcome := taskResultSuccess
 	if err != nil {
 		outcome = taskResultError
+		reconcileErrors.WithLabelValues(task, errorClass(err)).Inc()
 	}
 	reconcileTotal.WithLabelValues(task, outcome).Inc()
 	reconcileDuration.WithLabelValues(task).Observe(c.clock.Since(start).Seconds())

@@ -15,6 +15,7 @@
 package alertsuppression
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -37,15 +38,18 @@ const (
 )
 
 var (
-	// activeSuppressions tracks suppressions currently in-window. The "owner"
-	// label carries the mandatory Jira follow-up reference, feeding the
-	// SRE / SWE / leadership feedback loop on alert quality.
+	// activeSuppressions tracks the suppression state of every cataloged
+	// alert rule: 1 when a suppression is in-window, 0 when not. Emitting
+	// a series per catalog entry means the metric always has data (0 rather
+	// than absent series when nothing is suppressed). The Jira reference is
+	// deliberately not a label — it is free-form operator input with
+	// unbounded cardinality.
 	activeSuppressions = promauto.With(legacyregistry.Registerer()).NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "alertsuppression_active",
-			Help: "Alert suppressions currently in-window.",
+			Help: "1 when the alert rule has an in-window suppression, 0 otherwise. Always present for every cataloged rule.",
 		},
-		[]string{"scope", "alert_rule", "owner"},
+		[]string{"scope", "alert_rule"},
 	)
 
 	// actualRules tracks rendered rule resources present in the suppression
@@ -89,6 +93,20 @@ var (
 			Help: "Total number of alert suppression reconcile cycles per task and result.",
 		},
 		[]string{"task", "result"},
+	)
+
+	// reconcileErrors counts failed reconcile cycles per task and a bounded
+	// error class, so the dashboard and alerts can answer "what kind of
+	// failure" (RBAC, throttling, missing resource, ...) without reading
+	// logs. The class is derived from the underlying error (see errorClass);
+	// raw error strings are deliberately NOT used as label values to keep
+	// cardinality bounded.
+	reconcileErrors = promauto.With(legacyregistry.Registerer()).NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "alertsuppression_reconcile_errors_total",
+			Help: "Failed alert suppression reconcile cycles per task and error class.",
+		},
+		[]string{"task", "error_class"},
 	)
 
 	// reconcileDuration measures reconcile latency per task.
@@ -148,4 +166,34 @@ func recordAPIRequest(apiName, operation string, err error) {
 		}
 	}
 	apiRequestsTotal.WithLabelValues(apiName, operation, result).Inc()
+}
+
+// errorClass classifies a reconcile error into a bounded set of dashboard-
+// and alert-friendly categories. Azure API responses carry the most
+// actionable signal (authorization, throttling, missing or conflicting
+// resources), so azcore.ResponseError status codes drive the mapping;
+// everything else falls back to a small number of generic classes.
+func errorClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	var respErr *azcore.ResponseError
+	if errors.As(err, &respErr) {
+		switch respErr.StatusCode {
+		case http.StatusForbidden, http.StatusUnauthorized:
+			return "authz"
+		case http.StatusTooManyRequests:
+			return "throttled"
+		case http.StatusNotFound:
+			return "notfound"
+		case http.StatusConflict, http.StatusPreconditionFailed:
+			return "conflict"
+		default:
+			return "azure"
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "timeout"
+	}
+	return "other"
 }

@@ -136,7 +136,7 @@ func (c *Controller) reconcileSuppressions(ctx context.Context, logger logr.Logg
 	}
 
 	// Report per-suppression rendering status and activity metrics.
-	c.updateActiveSuppressions(suppressions, decisions)
+	c.updateActiveSuppressions(catalog, suppressions, decisions)
 	for key, suppression := range suppressions {
 		if err := c.updateRenderedCondition(ctx, suppression, decisions[key]); err != nil {
 			errs = append(errs, fmt.Errorf("updating status of suppression %q: %w", key, err))
@@ -258,12 +258,22 @@ func (c *Controller) updateRenderedCondition(
 	return nil
 }
 
-// updateActiveSuppressions recomputes the in-window suppression gauge.
+// updateActiveSuppressions recomputes the suppression-state gauge: one
+// series per cataloged alert rule, 1 when suppressed, 0 when not. This
+// guarantees the metric always has data (0 rather than absent series)
+// because the catalog is the full universe of suppressible rules.
 func (c *Controller) updateActiveSuppressions(
+	catalog map[string]*fleetapi.AlertRuleCatalogEntry,
 	suppressions map[string]*fleetapi.AlertSuppressionRule,
 	decisions map[string]*renderDecision,
 ) {
 	activeSuppressions.Reset()
+	for _, entry := range catalog {
+		activeSuppressions.WithLabelValues(
+			entry.Status.Scope,
+			entry.Status.AlertRuleName,
+		).Set(0)
+	}
 	for name, suppression := range suppressions {
 		if decisions[name] == nil || !decisions[name].render {
 			continue
@@ -271,7 +281,6 @@ func (c *Controller) updateActiveSuppressions(
 		activeSuppressions.WithLabelValues(
 			suppression.Spec.Scope,
 			suppression.Spec.AlertRuleName,
-			suppression.Spec.Jira,
 		).Set(1)
 	}
 }
