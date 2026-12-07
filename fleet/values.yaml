@@ -34,6 +34,12 @@ amwScaling:
   svcAzureMonitorWorkspaceId: "__svcAzureMonitorWorkspaceId__"
   hcpAzureMonitorWorkspaceId: "__hcpAzureMonitorWorkspaceId__"
 alertSuppression:
+  # How often the controller reconciles declared desired state (catalog
+  # build and suppression rendering).
+  pollInterval: "{{ .fleet.alertSuppression.pollInterval }}"
+  # How often the controller retires catalog entries of alert rules that
+  # disappeared upstream and audits rendered rules.
+  cleanupInterval: "{{ .fleet.alertSuppression.cleanupInterval }}"
   # The regional Azure Monitor Workspaces, one per suppression scope
   # (services, hcps); suppressions are scoped to a single workspace and
   # its alert rules.
@@ -46,12 +52,6 @@ alertSuppression:
   # processing rules (suppression actual state), keeping its write blast
   # radius limited to the resources it owns.
   aprResourceGroup: "{{ .aprRG }}"
-  # Kusto sync (compensation of suppressed alerts to the alert events
-  # Event Hub) is disabled while the admin handlers and the controller are
-  # under test: no Event Hub is configured, so the controller runs without
-  # compensation (empty namespace and hub name is the "off" state).
-  eventHubNamespace: ""
-  eventHubName: ""
 azureRegionAvailabilityZoneCount: {{ .azureRegionAvailabilityZoneCount }}
 nodePoolPlanning:
   profile: '{{ .fleet.nodePoolPlanning.profile }}'

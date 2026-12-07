@@ -113,18 +113,6 @@ spec:
         description: 'Rendered alert processing rules in subscription {{ $labels.subscription }} persist past their suppression window or after their suppression was cleared; a stuck rule can silently mask real alerts.'
         runbook_url: 'TBD'
         summary: 'Alert suppression rules stuck past their window in subscription {{ $labels.subscription }}'
-    - alert: AlertSuppressionKustoCompensationFailing
-      expr: |
-        sum by (scope, cluster) (
-          increase(alertsuppression_compensation_failures_total[15m])
-        ) > 0
-      for: 15m
-      labels:
-        severity: warning
-      annotations:
-        description: 'The alert suppression controller could not keep {{ $labels.scope }} suppressed alerts flowing to kusto; suppressed alert reporting is impacted.'
-        runbook_url: 'TBD'
-        summary: 'Alert suppression kusto compensation is failing for scope {{ $labels.scope }}'
     - alert: AlertSuppressionRuleCountNearCap
       # Azure caps alert processing rules at 1000 per subscription; alert
       # at 80% so new suppressions fail loudly before the cap is hit.
@@ -140,7 +128,7 @@ spec:
     - alert: AlertSuppressionApiThrottled
       expr: |
         sum by (api, cluster) (
-          rate(alertsuppression_api_requests_total{result="throttled"}[10m])
+          rate(alertsuppression_api_requests_total{status_code="429"}[10m])
         ) > 0
       for: 10m
       labels:

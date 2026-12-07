@@ -1708,6 +1708,25 @@
           "required": [
             "profile"
           ]
+        },
+        "alertSuppression": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Alert suppression controller settings.",
+          "properties": {
+            "pollInterval": {
+              "type": "string",
+              "description": "Interval at which the alert suppression controller reconciles declared desired state (alert rule catalog build and suppression rendering). Go duration format (e.g. 2m, 30s)."
+            },
+            "cleanupInterval": {
+              "type": "string",
+              "description": "Interval at which the alert suppression controller retires catalog entries of alert rules that disappeared upstream and audits rendered alert processing rules. Go duration format (e.g. 1h, 2m)."
+            }
+          },
+          "required": [
+            "pollInterval",
+            "cleanupInterval"
+          ]
         }
       },
       "additionalProperties": false,
@@ -1716,7 +1735,8 @@
         "managedIdentityName",
         "k8s",
         "registration",
-        "nodePoolPlanning"
+        "nodePoolPlanning",
+        "alertSuppression"
       ]
     },
     "adminApi": {

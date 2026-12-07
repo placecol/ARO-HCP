@@ -73,11 +73,10 @@ type RawControllerOptions struct {
 	AMWScalingPollInterval  time.Duration
 
 	AlertSupPollInterval    time.Duration
+	AlertSupCleanupInterval time.Duration
 	AlertSupScopeAMWs       []string
 	AlertSupPromRuleGroupRG string
 	AlertSupAprRG           string
-	AlertSupEHNamespace     string
-	AlertSupEHName          string
 
 	NodePoolProfile string
 
@@ -86,11 +85,12 @@ type RawControllerOptions struct {
 
 func DefaultControllerOptions() *RawControllerOptions {
 	return &RawControllerOptions{
-		HealthzListenAddress:   defaultHealthzListenAddress,
-		MetricsListenAddress:   defaultMetricsListenAddress,
-		LeaderElectionID:       defaultLeaderElectionID,
-		AMWScalingPollInterval: 30 * time.Minute,
-		AlertSupPollInterval:   2 * time.Minute,
+		HealthzListenAddress:    defaultHealthzListenAddress,
+		MetricsListenAddress:    defaultMetricsListenAddress,
+		LeaderElectionID:        defaultLeaderElectionID,
+		AMWScalingPollInterval:  30 * time.Minute,
+		AlertSupPollInterval:    2 * time.Minute,
+		AlertSupCleanupInterval: time.Hour,
 	}
 }
 
@@ -107,12 +107,11 @@ func BindControllerOptions(opts *RawControllerOptions, cmd *cobra.Command) error
 	cmd.Flags().StringVar(&opts.MetricsListenAddress, "metrics-listen-address", opts.MetricsListenAddress, "listen address for metrics server")
 	cmd.Flags().StringArrayVar(&opts.AMWWorkspaceResourceIDs, "amw-workspace-resource-id", opts.AMWWorkspaceResourceIDs, "Azure Monitor Workspace resource ID to manage ingestion limits for. Can be specified multiple times.")
 	cmd.Flags().DurationVar(&opts.AMWScalingPollInterval, "amw-scaling-poll-interval", opts.AMWScalingPollInterval, "Interval at which the AMW ingestion limits scaling controller checks utilization and scales limits.")
-	cmd.Flags().DurationVar(&opts.AlertSupPollInterval, "alert-suppression-poll-interval", opts.AlertSupPollInterval, "Interval at which the alert suppression controller reconciles desired state into alert processing rules.")
+	cmd.Flags().DurationVar(&opts.AlertSupPollInterval, "alert-suppression-poll-interval", opts.AlertSupPollInterval, "Interval at which the alert suppression controller reconciles desired state into alert suppression rules.")
+	cmd.Flags().DurationVar(&opts.AlertSupCleanupInterval, "alert-suppression-cleanup-interval", opts.AlertSupCleanupInterval, "Interval at which the alert suppression controller retires catalog entries of alert rules that disappeared upstream and audits rendered rules.")
 	cmd.Flags().StringArrayVar(&opts.AlertSupScopeAMWs, "alert-suppression-scope", opts.AlertSupScopeAMWs, "Alert suppression scope mapping '<scope>=<azure monitor workspace resource ID>' (e.g. hcps=/subscriptions/.../microsoft.monitor/accounts/hcps-eastus). Can be specified multiple times; at least one is required to enable the controller.")
 	cmd.Flags().StringVar(&opts.AlertSupPromRuleGroupRG, "alert-suppression-rule-groups-resource-group", opts.AlertSupPromRuleGroupRG, "Regional resource group hosting the Prometheus rule groups (the alert rule catalog source); the controller only reads from it.")
 	cmd.Flags().StringVar(&opts.AlertSupAprRG, "alert-suppression-apr-resource-group", opts.AlertSupAprRG, "Dedicated resource group where the controller renders alert processing rules (suppression actual state).")
-	cmd.Flags().StringVar(&opts.AlertSupEHNamespace, "alert-suppression-eventhub-namespace", opts.AlertSupEHNamespace, "Event Hub namespace receiving alert events for kusto; enables the kusto compensation of suppressed alerts when set together with --alert-suppression-eventhub-name.")
-	cmd.Flags().StringVar(&opts.AlertSupEHName, "alert-suppression-eventhub-name", opts.AlertSupEHName, "Event Hub receiving alert events for kusto (the hub the alerting action group writes to).")
 	cmd.Flags().StringVar(&opts.NodePoolProfile, "nodepool-profile", opts.NodePoolProfile, "Shadow-only node pool tier profile (ci, development, integration, production); empty disables reporting. Never mutates pools.")
 	cmd.Flags().IntVar(&opts.AzureRegionAvailabilityZoneCount, "azure-region-availability-zone-count", opts.AzureRegionAvailabilityZoneCount, fmt.Sprintf("Number of availability zones the region offers. Node pool planning fails if this is below %d.", compute.RequiredAvailabilityZones))
 	for _, flag := range []string{
@@ -190,8 +189,8 @@ func (o *RawControllerOptions) Validate(ctx context.Context) (*ValidatedControll
 		if o.AlertSupPollInterval <= 0 {
 			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-poll-interval must be positive when alert suppression scopes are configured"))
 		}
-		if (o.AlertSupEHNamespace == "") != (o.AlertSupEHName == "") {
-			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-eventhub-namespace and --alert-suppression-eventhub-name must be set together"))
+		if o.AlertSupCleanupInterval <= 0 {
+			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-cleanup-interval must be positive when alert suppression scopes are configured"))
 		}
 	}
 
@@ -215,9 +214,6 @@ func (o *RawControllerOptions) Validate(ctx context.Context) (*ValidatedControll
 	}, nil
 }
 
-// parseAlertSupScopes parses repeated
-// "<scope>=<azure monitor workspace resource ID>" flag values into a map.
-// An empty input yields an empty map (the feature is disabled).
 func parseAlertSupScopes(values []string) (map[string]string, error) {
 	scopes := make(map[string]string, len(values))
 	for _, value := range values {
@@ -225,9 +221,7 @@ func parseAlertSupScopes(values []string) (map[string]string, error) {
 		if !found {
 			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-scope %q must be of the form <scope>=<azure monitor workspace resource ID>", value))
 		}
-		// Validate the scope via the alert document resource ID helpers, which
-		// reject scopes that are not valid AMW scope names.
-		if _, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceIDString(scope, "scope"); err != nil {
+		if _, err := fleetapihelpers.ToAlertScopeResourceIDString(scope); err != nil {
 			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-scope %q: %w", value, err))
 		}
 		parsed, err := azcorearm.ParseResourceID(amwResourceID)
@@ -259,13 +253,11 @@ type controllerOptions struct {
 	azureClientOptions      *policy.ClientOptions
 	nodePoolProfile         *compute.Profile
 	nodePoolZones           []string
-
 	alertSupPollInterval    time.Duration
+	alertSupCleanupInterval time.Duration
 	alertSupScopes          map[string]string
 	alertSupPromRuleGroupRG string
 	alertSupAprRG           string
-	alertSupEHNamespace     string
-	alertSupEHName          string
 }
 
 type ControllerOptions struct {
@@ -335,11 +327,10 @@ func (o *ValidatedControllerOptions) Complete(ctx context.Context) (*ControllerO
 			nodePoolProfile:         o.nodePoolProfile,
 			nodePoolZones:           o.nodePoolZones,
 			alertSupPollInterval:    o.AlertSupPollInterval,
+			alertSupCleanupInterval: o.AlertSupCleanupInterval,
 			alertSupScopes:          o.alertSupScopes,
 			alertSupPromRuleGroupRG: o.AlertSupPromRuleGroupRG,
 			alertSupAprRG:           o.AlertSupAprRG,
-			alertSupEHNamespace:     o.AlertSupEHNamespace,
-			alertSupEHName:          o.AlertSupEHName,
 		},
 	}, nil
 }
@@ -376,11 +367,10 @@ func (o *ControllerOptions) Run(ctx context.Context) error {
 		NodePoolProfile:         o.nodePoolProfile,
 		NodePoolZones:           o.nodePoolZones,
 		AlertSupPollInterval:    o.alertSupPollInterval,
+		AlertSupCleanupInterval: o.alertSupCleanupInterval,
 		AlertSupScopes:          o.alertSupScopes,
 		AlertSupPromRuleGroupRG: o.alertSupPromRuleGroupRG,
 		AlertSupAprRG:           o.alertSupAprRG,
-		AlertSupEHNamespace:     o.alertSupEHNamespace,
-		AlertSupEHName:          o.alertSupEHName,
 	}
 	return mgr.Run(ctx)
 }

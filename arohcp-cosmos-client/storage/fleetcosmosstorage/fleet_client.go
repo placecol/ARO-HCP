@@ -45,25 +45,15 @@ type FleetDBClient interface {
 	Stamps() StampsCRUD
 	HCPResourceRequirements() cosmosstorageutils.ResourceCRUD[fleetapi.HCPResourceRequirements, *fleetapi.HCPResourceRequirements]
 	ControlPlaneVersionRollouts() cosmosstorageutils.ValidatingResourceCRUD[fleetapi.ControlPlaneVersionRollout, *fleetapi.ControlPlaneVersionRollout]
-	// AlertScopes returns the CRUD for top-level alert scope documents.
-	AlertScopes() cosmosstorageutils.ResourceCRUD[fleetapi.AlertScope, *fleetapi.AlertScope]
 	// AlertRuleCatalogEntries returns the CRUD for alert rule catalog entry
 	// documents nested under the given alert scope. Operations are scoped to
 	// the scope's partition; use GlobalListers().AlertRuleCatalogEntries() to
 	// list entries across scopes.
 	AlertRuleCatalogEntries(scope string) cosmosstorageutils.ResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry]
-	// AlertSuppressionRules returns the CRUD for suppression documents
-	// nested under the given alert rule's catalog entry (one per alert rule,
-	// fixed leaf name). Operations are scoped to the alert scope's
-	// partition; use AlertSuppressionRulesInScope to list the suppressions
-	// of one scope, or GlobalListers().AlertSuppressionRules() to list them
-	// across scopes.
-	AlertSuppressionRules(scope, alertRuleName string) cosmosstorageutils.ResourceCRUD[fleetapi.AlertSuppressionRule, *fleetapi.AlertSuppressionRule]
-	// AlertSuppressionRulesInScope returns a lister for the suppression
-	// documents in the given alert scope's partition: a single-partition
-	// query, avoiding the cross-partition fan-out of
-	// GlobalListers().AlertSuppressionRules().
-	AlertSuppressionRulesInScope(scope string) cosmosstorageutils.GlobalLister[fleetapi.AlertSuppressionRule]
+	// AlertDocumentsInScope returns a lister that retrieves the alert rule
+	// catalog entries of the given alert scope's partition (each carrying
+	// its optional suppression) one CosmosDB results page at a time.
+	AlertDocumentsInScope(scope string) AlertPartitionLister
 	GlobalListers() FleetGlobalListers
 }
 
@@ -91,7 +81,6 @@ type FleetGlobalListers interface {
 	ControlPlaneVersionRollouts() cosmosstorageutils.GlobalLister[fleetapi.ControlPlaneVersionRollout]
 	HCPResourceRequirements() cosmosstorageutils.GlobalLister[fleetapi.HCPResourceRequirements]
 	AlertRuleCatalogEntries() cosmosstorageutils.GlobalLister[fleetapi.AlertRuleCatalogEntry]
-	AlertSuppressionRules() cosmosstorageutils.GlobalLister[fleetapi.AlertSuppressionRule]
 }
 
 type cosmosFleetDBClient struct {
@@ -160,16 +149,6 @@ func (c *cosmosFleetDBClient) ControlPlaneVersionRollouts() cosmosstorageutils.V
 	)
 }
 
-func (c *cosmosFleetDBClient) AlertScopes() cosmosstorageutils.ResourceCRUD[fleetapi.AlertScope, *fleetapi.AlertScope] {
-	// Alert scopes are top-level fleet documents partitioned by their own
-	// name (FleetPartitionKeyDeriver): everything nested under a scope —
-	// its catalog entries and their suppressions — co-locates in the
-	// scope's partition.
-	return cosmosstorageutils.NewCosmosResourceCRUDWithStrategies[fleetapi.AlertScope, *fleetapi.AlertScope, cosmosstorageutils.GenericDocument[fleetapi.AlertScope]](
-		c.container, nil, fleetapi.AlertScopeResourceType,
-		cosmosstorageutils.FleetPartitionKeyDeriver{}, cosmosstorageutils.FleetResourceIDBuilder{})
-}
-
 func (c *cosmosFleetDBClient) AlertRuleCatalogEntries(scope string) cosmosstorageutils.ResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry] {
 	scopeResourceID, err := fleetapihelpers.ToAlertScopeResourceID(scope)
 	if err != nil {
@@ -180,27 +159,10 @@ func (c *cosmosFleetDBClient) AlertRuleCatalogEntries(scope string) cosmosstorag
 		cosmosstorageutils.FleetPartitionKeyDeriver{}, cosmosstorageutils.FleetResourceIDBuilder{})
 }
 
-func (c *cosmosFleetDBClient) AlertSuppressionRules(scope, alertRuleName string) cosmosstorageutils.ResourceCRUD[fleetapi.AlertSuppressionRule, *fleetapi.AlertSuppressionRule] {
-	entryResourceID, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceID(scope, alertRuleName)
-	if err != nil {
-		panic(fmt.Sprintf("invalid alert document identity %q/%q: %v", scope, alertRuleName, err))
-	}
-	return cosmosstorageutils.NewCosmosResourceCRUDWithStrategies[fleetapi.AlertSuppressionRule, *fleetapi.AlertSuppressionRule, cosmosstorageutils.GenericDocument[fleetapi.AlertSuppressionRule]](
-		c.container, entryResourceID, fleetapi.AlertSuppressionRuleResourceType,
-		cosmosstorageutils.FleetPartitionKeyDeriver{}, cosmosstorageutils.FleetResourceIDBuilder{})
-}
-
-func (c *cosmosFleetDBClient) AlertSuppressionRulesInScope(scope string) cosmosstorageutils.GlobalLister[fleetapi.AlertSuppressionRule] {
-	if _, err := fleetapihelpers.ToAlertScopeResourceID(scope); err != nil {
-		panic(fmt.Sprintf("invalid alert scope %q: %v", scope, err))
-	}
-	// The scope's name is the partition key of every suppression document
-	// in it, so scoping the query to that partition avoids a cross-partition
-	// fan-out.
-	return &cosmosstorageutils.CosmosGlobalLister[fleetapi.AlertSuppressionRule, cosmosstorageutils.GenericDocument[fleetapi.AlertSuppressionRule]]{
-		ContainerClient: c.container,
-		ResourceTypes:   []azcorearm.ResourceType{fleetapi.AlertSuppressionRuleResourceType},
-		PartitionKey:    strings.ToLower(scope),
+func (c *cosmosFleetDBClient) AlertDocumentsInScope(scope string) AlertPartitionLister {
+	return &alertPartitionLister{
+		container:    c.container,
+		partitionKey: alertPartitionKeyFromScope(scope),
 	}
 }
 
@@ -312,14 +274,5 @@ func (g *cosmosFleetGlobalListers) AlertRuleCatalogEntries() cosmosstorageutils.
 	return &cosmosstorageutils.CosmosGlobalLister[fleetapi.AlertRuleCatalogEntry, cosmosstorageutils.GenericDocument[fleetapi.AlertRuleCatalogEntry]]{
 		ContainerClient: g.container,
 		ResourceTypes:   []azcorearm.ResourceType{fleetapi.AlertRuleCatalogEntryResourceType},
-	}
-}
-
-func (g *cosmosFleetGlobalListers) AlertSuppressionRules() cosmosstorageutils.GlobalLister[fleetapi.AlertSuppressionRule] {
-	// Suppression documents are partitioned by their alert scope's name, so
-	// listing every suppression is a cross-partition query.
-	return &cosmosstorageutils.CosmosGlobalLister[fleetapi.AlertSuppressionRule, cosmosstorageutils.GenericDocument[fleetapi.AlertSuppressionRule]]{
-		ContainerClient: g.container,
-		ResourceTypes:   []azcorearm.ResourceType{fleetapi.AlertSuppressionRuleResourceType},
 	}
 }

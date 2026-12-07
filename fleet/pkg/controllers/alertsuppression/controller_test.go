@@ -16,7 +16,6 @@ package alertsuppression
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -29,7 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	testclock "k8s.io/utils/clock/testing"
 
-	azcorearm "github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	azfake "github.com/Azure/azure-sdk-for-go/sdk/azcore/fake"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
@@ -39,6 +38,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/prometheusrulegroups/armprometheusrulegroups"
 
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
+	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/apihelpers/fleetapihelpers"
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/storage/fleetcosmosstorage"
 	"github.com/Azure/ARO-HCP/internal/database/cosmosstoragetesting/fleetcosmosstoragetesting"
 	"github.com/Azure/ARO-HCP/internal/utils"
@@ -60,15 +60,14 @@ func (f *fakeAPRServer) newAPRClient(t *testing.T) *armAPRClient {
 	client, err := armalertprocessingrules.NewClient(
 		testSubscription,
 		&azfake.TokenCredential{},
-		&azcorearm.ClientOptions{
-			ClientOptions: policy.ClientOptions{
-				Transport: armaprfake.NewServerTransport(&armaprfake.Server{
-					CreateOrUpdate:              f.createOrUpdate,
-					Delete:                      f.delete,
-					NewListByResourceGroupPager: f.listByResourceGroup,
-				}),
-			},
-		},
+		withAPIRequestPolicy(&policy.ClientOptions{
+			Transport: armaprfake.NewServerTransport(&armaprfake.Server{
+				CreateOrUpdate:              f.createOrUpdate,
+				GetByName:                   f.getByName,
+				Delete:                      f.delete,
+				NewListByResourceGroupPager: f.listByResourceGroup,
+			}),
+		}),
 	)
 	require.NoError(t, err)
 	return &armAPRClient{client: client}
@@ -87,6 +86,18 @@ func (f *fakeAPRServer) createOrUpdate(_ context.Context, _ string, _ string, ru
 	f.rules[*rule.Name] = stored
 	var resp azfake.Responder[armalertprocessingrules.ClientCreateOrUpdateResponse]
 	resp.SetResponse(http.StatusOK, armalertprocessingrules.ClientCreateOrUpdateResponse{AlertProcessingRule: stored}, nil)
+	return resp, azfake.ErrorResponder{}
+}
+
+func (f *fakeAPRServer) getByName(_ context.Context, _ string, ruleName string, _ *armalertprocessingrules.ClientGetByNameOptions) (azfake.Responder[armalertprocessingrules.ClientGetByNameResponse], azfake.ErrorResponder) {
+	rule, ok := f.rules[ruleName]
+	if !ok {
+		var errResp azfake.ErrorResponder
+		errResp.SetError(&azcore.ResponseError{StatusCode: http.StatusNotFound})
+		return azfake.Responder[armalertprocessingrules.ClientGetByNameResponse]{}, errResp
+	}
+	var resp azfake.Responder[armalertprocessingrules.ClientGetByNameResponse]
+	resp.SetResponse(http.StatusOK, armalertprocessingrules.ClientGetByNameResponse{AlertProcessingRule: rule}, nil)
 	return resp, azfake.ErrorResponder{}
 }
 
@@ -110,39 +121,37 @@ func (f *fakeAPRServer) listByResourceGroup(_ string, _ *armalertprocessingrules
 	return pager
 }
 
+// fakeRuleGroupLister serves the region's rule groups: paged for listing
+// (two groups per page, so tests exercise the paging loop) and by name for
+// the cleanup mode's existence checks. A group absent from the slice gets
+// a 404; a group present without an entry's rule fails the membership
+// check.
 type fakeRuleGroupLister struct {
 	groups []armprometheusrulegroups.PrometheusRuleGroupResource
 	err    error
 }
 
-func (f *fakeRuleGroupLister) listByResourceGroup(context.Context, string) ([]armprometheusrulegroups.PrometheusRuleGroupResource, error) {
-	return f.groups, f.err
-}
-
-type fakeARGQuerier struct {
-	records []map[string]any
-	queries []string
-	err     error
-}
-
-func (f *fakeARGQuerier) query(_ context.Context, query string) ([]map[string]any, error) {
-	f.queries = append(f.queries, query)
-	return f.records, f.err
-}
-
-type fakeEventHubProducer struct {
-	bodies [][]byte
-	closed bool
-}
-
-func (f *fakeEventHubProducer) send(_ context.Context, bodies [][]byte) error {
-	f.bodies = append(f.bodies, bodies...)
+func (f *fakeRuleGroupLister) forEachPage(_ context.Context, _ string, fn func([]armprometheusrulegroups.PrometheusRuleGroupResource) bool) error {
+	if f.err != nil {
+		return f.err
+	}
+	const pageSize = 2
+	for i := 0; i < len(f.groups); i += pageSize {
+		end := min(i+pageSize, len(f.groups))
+		if !fn(f.groups[i:end]) {
+			return nil
+		}
+	}
 	return nil
 }
 
-func (f *fakeEventHubProducer) close(context.Context) error {
-	f.closed = true
-	return nil
+func (f *fakeRuleGroupLister) get(_ context.Context, _, name string) (armprometheusrulegroups.PrometheusRuleGroupResource, error) {
+	for i := range f.groups {
+		if f.groups[i].Name != nil && *f.groups[i].Name == name {
+			return f.groups[i], nil
+		}
+	}
+	return armprometheusrulegroups.PrometheusRuleGroupResource{}, &azcore.ResponseError{StatusCode: http.StatusNotFound}
 }
 
 const (
@@ -150,7 +159,10 @@ const (
 	testSubscription = "00000000-0000-0000-0000-000000000000"
 	testResourceGrp  = "test-rg"
 	testClockTime    = "2026-11-30T12:00:00Z"
+	testAlertRule    = "kubernetes-apps/KubePodNotReady"
 )
+
+const testAMWResourceID = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test-rg/providers/Microsoft.Monitor/accounts/hcps-test"
 
 func mustTime(t *testing.T, value string) time.Time {
 	t.Helper()
@@ -159,7 +171,7 @@ func mustTime(t *testing.T, value string) time.Time {
 	return parsed
 }
 
-func newTestController(t *testing.T, resources []any) (*Controller, *fakeAPRServer, *fakeRuleGroupLister, *fakeARGQuerier, *fakeEventHubProducer) {
+func newTestController(t *testing.T, resources []any) (*Controller, *fakeAPRServer, *fakeRuleGroupLister) {
 	t.Helper()
 
 	ctx := utils.ContextWithLogger(t.Context(), testr.New(t))
@@ -168,15 +180,14 @@ func newTestController(t *testing.T, resources []any) (*Controller, *fakeAPRServ
 
 	apr := newFakeAPRServer()
 	groups := &fakeRuleGroupLister{}
-	arg := &fakeARGQuerier{}
-	hub := &fakeEventHubProducer{}
 	now, err := time.Parse(time.RFC3339, testClockTime)
 	require.NoError(t, err)
 
 	controller := &Controller{
-		name:          AlertSuppressionControllerName,
-		pollInterval:  defaultPollInterval,
-		fleetDBClient: mockDB,
+		name:            AlertSuppressionControllerName,
+		pollInterval:    defaultPollInterval,
+		cleanupInterval: defaultCleanupInterval,
+		fleetDBClient:   mockDB,
 		scopes: []scopeConfig{{
 			name:          testScope,
 			amwResourceID: testAMWResourceID,
@@ -185,16 +196,11 @@ func newTestController(t *testing.T, resources []any) (*Controller, *fakeAPRServ
 		aprRG:           testResourceGrp,
 		subscription:    testSubscription,
 		aprClient:       apr.newAPRClient(t),
-		ruleGroups:      groups,
-		argQuerier:      arg,
-		dedup:           newForwardedAlerts(),
+		promRuleGroups:  groups,
 		clock:           testclock.NewFakeClock(now),
 	}
-	// The event hub is wired directly (not lazily) when configured in tests.
-	controller.eventHub = hub
-	controller.eventHubCfg = eventHubConfig{namespace: "ns", hubName: "metric-alerts"}
 
-	return controller, apr, groups, arg, hub
+	return controller, apr, groups
 }
 
 func ruleGroup(name, amwResourceID string, alerts ...string) armprometheusrulegroups.PrometheusRuleGroupResource {
@@ -217,17 +223,30 @@ func ruleGroup(name, amwResourceID string, alerts ...string) armprometheusrulegr
 	}
 }
 
-func suppressionDocument(t *testing.T, name, scope, alertRuleName string, mutate func(*fleetapi.AlertSuppressionRule)) *fleetapi.AlertSuppressionRule {
+// suppressedCatalogEntry builds a catalog entry carrying an in-window
+// suppression at generation 1 (unacted-on), optionally mutated.
+func suppressedCatalogEntry(t *testing.T, scope, alertRuleName string, mutate func(*fleetapi.AlertSuppressionSpec)) *fleetapi.AlertRuleCatalogEntry {
 	t.Helper()
-	doc := fleetcosmosstorage.NewAlertSuppressionRule(scope, alertRuleName)
-	doc.Spec.Start = metav1.Time{Time: mustTime(t, "2026-11-30T00:00:00Z")}
-	doc.Spec.End = metav1.Time{Time: mustTime(t, "2026-12-01T00:00:00Z")}
-	doc.Spec.Jira = "ARO-1234"
-	doc.Spec.Reason = "known-issue investigation"
-	if mutate != nil {
-		mutate(doc)
+	entry := fleetcosmosstorage.NewAlertRuleCatalogEntry(scope, alertRuleName)
+	entry.Suppression = &fleetapi.AlertSuppressionSpec{
+		Start:  metav1.Time{Time: mustTime(t, "2026-11-30T00:00:00Z")},
+		End:    metav1.Time{Time: mustTime(t, "2026-12-01T00:00:00Z")},
+		Jira:   "ARO-1234",
+		Reason: "known-issue investigation",
 	}
-	return doc
+	entry.Generation = 1
+	if mutate != nil {
+		mutate(entry.Suppression)
+	}
+	return entry
+}
+
+// suppressionSpec returns the shared in-window suppression spec, optionally
+// mutated, for seeding rendered rules.
+func suppressionSpec(t *testing.T, mutate func(*fleetapi.AlertSuppressionSpec)) *fleetapi.AlertSuppressionSpec {
+	t.Helper()
+	entry := suppressedCatalogEntry(t, testScope, testAlertRule, mutate)
+	return entry.Suppression
 }
 
 func suppressionDocName(t *testing.T, scope, alertRuleName string) string {
@@ -237,254 +256,339 @@ func suppressionDocName(t *testing.T, scope, alertRuleName string) string {
 	return name
 }
 
-func listSuppressions(t *testing.T, controller *Controller) map[string]*fleetapi.AlertSuppressionRule {
+// runSync and runCleanup run one reconcile of the respective mode.
+func runSync(t *testing.T, controller *Controller) error {
 	t.Helper()
-	suppressions, err := controller.listSuppressions(t.Context())
-	require.NoError(t, err)
-	return suppressions
+	return controller.syncOnce(utils.ContextWithLogger(t.Context(), testr.New(t)), syncReconcileKey)
 }
 
-func listCatalog(t *testing.T, controller *Controller) map[string]*fleetapi.AlertRuleCatalogEntry {
+func runCleanup(t *testing.T, controller *Controller) error {
 	t.Helper()
-	entries, err := controller.listCatalogEntries(t.Context())
-	require.NoError(t, err)
-	return entries
+	return controller.syncOnce(utils.ContextWithLogger(t.Context(), testr.New(t)), cleanupReconcileKey)
 }
 
-func TestReconcileCatalogCreatesEntriesForDiscoveredRules(t *testing.T) {
+// listCatalogEntries returns the catalog entries stored in the test scope's
+// partition, keyed by resource ID, following every page.
+func listCatalogEntries(t *testing.T, controller *Controller) map[string]*fleetapi.AlertRuleCatalogEntry {
+	t.Helper()
+	entries := make(map[string]*fleetapi.AlertRuleCatalogEntry)
+	lister := controller.fleetDBClient.AlertDocumentsInScope(testScope)
+	continuationToken := ""
+	for {
+		page, err := lister.Page(t.Context(), continuationToken, fleetcosmosstorage.AlertEntriesAll, time.Time{})
+		require.NoError(t, err)
+		for _, entry := range page.Entries {
+			if entry.ResourceID != nil {
+				entries[entry.ResourceID.String()] = entry
+			}
+		}
+		if page.NextContinuationToken == "" {
+			return entries
+		}
+		continuationToken = page.NextContinuationToken
+	}
+}
+
+func catalogEntry(t *testing.T, controller *Controller, scope, alertRuleName string) *fleetapi.AlertRuleCatalogEntry {
+	t.Helper()
+	entryResourceID, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceID(scope, alertRuleName)
+	require.NoError(t, err)
+	entry, err := controller.fleetDBClient.AlertRuleCatalogEntries(scope).Get(t.Context(), entryResourceID.Name)
+	require.NoError(t, err)
+	return entry
+}
+
+func TestSyncCreatesCatalogEntriesForDiscoveredRules(t *testing.T) {
 	t.Parallel()
 
-	controller, _, groups, _, _ := newTestController(t, nil)
+	controller, _, groups := newTestController(t, nil)
 	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
 		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady", "KubeDeploymentNotReady"),
 		ruleGroup("hcp-cluster-operators", testAMWResourceID, "ClusterOperatorDegraded"),
 	}
 
-	desired, err := controller.reconcileCatalog(t.Context(), testr.New(t))
-	require.NoError(t, err)
-	require.Len(t, desired, 3)
+	require.NoError(t, runSync(t, controller))
+	require.Len(t, listCatalogEntries(t, controller), 3)
 
-	entries := listCatalog(t, controller)
-	require.Len(t, entries, 3)
-
-	entry, err := controller.fleetDBClient.AlertRuleCatalogEntries("hcps").Get(t.Context(), "kubernetes-apps~KubePodNotReady")
-	require.NoError(t, err, "catalog entries are keyed by the encoded join key")
+	entry := catalogEntry(t, controller, "hcps", "kubernetes-apps/KubePodNotReady")
 	require.Equal(t, "hcps", entry.Status.Scope)
 	require.Equal(t, "kubernetes-apps/KubePodNotReady", entry.Status.AlertRuleName)
 
 	// A second pass is idempotent: no duplicate documents.
-	_, err = controller.reconcileCatalog(t.Context(), testr.New(t))
-	require.NoError(t, err)
-	entries = listCatalog(t, controller)
-	require.Len(t, entries, 3)
+	require.NoError(t, runSync(t, controller))
+	require.Len(t, listCatalogEntries(t, controller), 3)
 }
 
-func TestReconcileCatalogSkipsRulesOutsideConfiguredWorkspaces(t *testing.T) {
+func TestSyncSkipsRulesOutsideConfiguredWorkspaces(t *testing.T) {
 	t.Parallel()
 
-	controller, _, groups, _, _ := newTestController(t, nil)
+	controller, _, groups := newTestController(t, nil)
 	otherAMW := "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test-rg/providers/Microsoft.Monitor/accounts/other-workspace"
 	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
 		ruleGroup("elsewhere", otherAMW, "SomeAlert"),
-		ruleGroup("disabled-group", testAMWResourceID, "SomeAlert"), // disabled below
 	}
-	groups.groups[1].Properties.Enabled = to.Ptr(false)
 
-	desired, err := controller.reconcileCatalog(t.Context(), testr.New(t))
-	require.NoError(t, err)
-	require.Empty(t, desired, "rule groups on other workspaces and disabled groups are not cataloged")
+	require.NoError(t, runSync(t, controller))
+	require.Empty(t, listCatalogEntries(t, controller), "rule groups on other workspaces are not cataloged")
 }
 
-func TestReconcileCatalogDiscoveryFailureIsFailSafe(t *testing.T) {
+func TestSyncListingFailureIsFailSafe(t *testing.T) {
 	t.Parallel()
 
-	controller, _, groups, _, _ := newTestController(t, nil)
+	controller, apr, groups := newTestController(t, nil)
 	groups.err = errors.New("arm listing failed")
 
-	desired, err := controller.reconcileCatalog(t.Context(), testr.New(t))
+	err := runSync(t, controller)
 	require.Error(t, err)
-	require.Nil(t, desired, "a failed discovery yields no desired set so nothing is cleaned up")
-
-	// The full sync skips the deletion paths on discovery failure, even with
-	// stale catalog entries present.
-	err = controller.syncOnce(utils.ContextWithLogger(t.Context(), testr.New(t)))
-	require.Error(t, err)
-	require.NotContains(t, fmt.Sprintf("%v", err), "cleanup:", "cleanup must not run against a partial view")
+	require.Contains(t, err.Error(), "listing prometheus rule groups")
+	require.Empty(t, apr.deleted, "nothing is acted on when discovery fails")
 }
 
-func TestCleanupDisappearedRunsTheDocumentedSequence(t *testing.T) {
+func TestSyncRendersInWindowSuppressions(t *testing.T) {
 	t.Parallel()
 
-	name := "hcps~kubernetes-apps~KubePodNotReady"
-	controller, apr, groups, _, _ := newTestController(t, []any{
-		fleetcosmosstorage.NewAlertRuleCatalogEntry("hcps", "kubernetes-apps/KubePodNotReady"),
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
-	})
-	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
-		ruleGroup("kubernetes-apps", testAMWResourceID, "KubeDeploymentNotReady"), // KubePodNotReady is gone
-	}
-
-	// Seed a rendered rule that must be cleaned up with the entry.
-	rendered := RenderAlertProcessingRule(
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
-		testAMWResourceID, nil, 0)
-	apr.rules[*rendered.Name] = rendered
-
-	desired, err := controller.reconcileCatalog(t.Context(), testr.New(t))
-	require.NoError(t, err)
-	require.NoError(t, controller.cleanupDisappeared(t.Context(), testr.New(t), desired))
-
-	// The rendered actual state was deleted first...
-	require.Equal(t, []string{*rendered.Name}, apr.deleted)
-	// ...then the desired state, then the catalog entry.
-	require.Empty(t, listSuppressions(t, controller), "the suppression document is deleted")
-	require.NotContains(t, listCatalog(t, controller), name, "the catalog entry is deleted")
-	// The surviving alert rule's entry is untouched.
-	require.Len(t, listCatalog(t, controller), 1)
-}
-
-func TestCleanupKeepsEntriesForConfiguredScopeOnly(t *testing.T) {
-	t.Parallel()
-
-	// An entry in a scope that is no longer configured is treated as
-	// disappeared: deconfiguring a scope retires its catalog.
-	controller, apr, groups, _, _ := newTestController(t, []any{
-		fleetcosmosstorage.NewAlertRuleCatalogEntry("services", "kubernetes-apps/KubePodNotReady"),
-	})
-	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
-		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
-	}
-
-	desired, err := controller.reconcileCatalog(t.Context(), testr.New(t))
-	require.NoError(t, err)
-	require.NoError(t, controller.cleanupDisappeared(t.Context(), testr.New(t), desired))
-
-	entries := listCatalog(t, controller)
-	require.Len(t, entries, 1)
-	require.Contains(t, entries, suppressionDocName(t, "hcps", "kubernetes-apps/KubePodNotReady"),
-		"the configured scope keeps its catalog entry; only the deconfigured scope is retired")
-	require.NotContains(t, entries, "services~kubernetes-apps~kubepodnotready")
-	require.Empty(t, apr.deleted, "no rules were rendered for the deconfigured scope")
-}
-
-func TestReconcileSuppressionsRendersInWindowSuppressions(t *testing.T) {
-	t.Parallel()
-
-	name := "hcps~kubernetes-apps~KubePodNotReady"
-	controller, apr, groups, _, _ := newTestController(t, []any{
-		fleetcosmosstorage.NewAlertRuleCatalogEntry("hcps", "kubernetes-apps/KubePodNotReady"),
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", func(doc *fleetapi.AlertSuppressionRule) {
-			doc.Spec.Filters = []string{"cluster-one", "cluster-two", "cluster-three", "cluster-four", "cluster-five", "cluster-six"}
+	controller, apr, groups := newTestController(t, []any{
+		suppressedCatalogEntry(t, testScope, testAlertRule, func(spec *fleetapi.AlertSuppressionSpec) {
+			spec.Filters = []string{"cluster-one", "cluster-two", "cluster-three", "cluster-four", "cluster-five", "cluster-six"}
 		}),
 	})
 	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
 		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
 	}
 
-	require.NoError(t, controller.reconcileSuppressions(t.Context(), testr.New(t)))
+	require.NoError(t, runSync(t, controller))
 
 	// Six filters shard across two rules (five per rule).
+	shard0 := APRResourceName(testScope, testAlertRule, 0)
+	shard1 := APRResourceName(testScope, testAlertRule, 1)
 	require.Len(t, apr.rules, 2)
 	require.Len(t, apr.created, 2)
-	shard0 := APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0)
-	shard1 := APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 1)
-	require.Contains(t, apr.rules, shard0)
-	require.Contains(t, apr.rules, shard1)
 
-	// The suppression reports Rendered=True.
-	suppression := listSuppressions(t, controller)[suppressionDocName(t, "hcps", "kubernetes-apps/KubePodNotReady")]
-	condition := metaFindCondition(t, suppression)
+	// The entry is stamped: generation observed, inventory recorded,
+	// Rendered=True.
+	entry := catalogEntry(t, controller, testScope, testAlertRule)
+	require.Equal(t, entry.Generation, entry.Status.ObservedGeneration, "the declaration has been acted on")
+	require.Equal(t, []string{shard0, shard1}, entry.Status.RenderedAPRs)
+	condition := metaFindCondition(t, entry)
 	require.Equal(t, metav1.ConditionTrue, condition.Status)
 	require.Equal(t, "Rendered", condition.Reason)
 
 	// A second pass converges without more writes.
-	require.NoError(t, controller.reconcileSuppressions(t.Context(), testr.New(t)))
+	require.NoError(t, runSync(t, controller))
 	require.Len(t, apr.created, 2, "steady state creates nothing new")
+	require.Empty(t, apr.deleted, "steady state deletes nothing")
 }
 
-func TestReconcileSuppressionsOutOfWindowDeletesRules(t *testing.T) {
+func TestSyncProcessesEntriesAcrossBatches(t *testing.T) {
 	t.Parallel()
 
-	name := "hcps~kubernetes-apps~KubePodNotReady"
-	controller, apr, groups, _, _ := newTestController(t, []any{
-		fleetcosmosstorage.NewAlertRuleCatalogEntry("hcps", "kubernetes-apps/KubePodNotReady"),
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
+	// The Cosmos mock pages with two entries per page and the rule group
+	// lister with two groups per page, so five rules exercise both
+	// continuation loops.
+	controller, apr, groups := newTestController(t, []any{
+		suppressedCatalogEntry(t, testScope, "rule-group/Alert1", nil),
+		suppressedCatalogEntry(t, testScope, "rule-group/Alert2", nil),
+		suppressedCatalogEntry(t, testScope, "rule-group/Alert3", nil),
+		suppressedCatalogEntry(t, testScope, "rule-group/Alert4", nil),
+		suppressedCatalogEntry(t, testScope, "rule-group/Alert5", nil),
 	})
+	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
+		ruleGroup("rule-group", testAMWResourceID, "Alert1", "Alert2", "Alert3"),
+		ruleGroup("rule-group-2", testAMWResourceID, "Alert4", "Alert5"),
+	}
+
+	require.NoError(t, runSync(t, controller))
+
+	require.Len(t, apr.rules, 5, "every entry was rendered, regardless of which batch held it")
+	for _, alert := range []string{"Alert1", "Alert2", "Alert3", "Alert4", "Alert5"} {
+		require.Contains(t, apr.rules, APRResourceName(testScope, "rule-group/"+alert, 0))
+	}
+}
+
+func TestSyncClearsClearedSuppressions(t *testing.T) {
+	t.Parallel()
+
+	// The entry's suppression was cleared (generation bumped) after rules
+	// were rendered: the recorded inventory drives their removal.
+	controller, apr, groups := newTestController(t, nil)
+	entry := suppressedCatalogEntry(t, testScope, testAlertRule, nil)
+	entry.Suppression = nil
+	shard0 := APRResourceName(testScope, testAlertRule, 0)
+	entry.Status.RenderedAPRs = []string{shard0}
+	_, err := controller.fleetDBClient.AlertRuleCatalogEntries(testScope).Create(t.Context(), entry, nil)
+	require.NoError(t, err)
 	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
 		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
 	}
-
-	// Render once, then expire the window.
-	require.NoError(t, controller.reconcileSuppressions(t.Context(), testr.New(t)))
-	require.Len(t, apr.rules, 1)
-
-	docName := suppressionDocName(t, "hcps", "kubernetes-apps/KubePodNotReady")
-	existing := listSuppressions(t, controller)[docName]
-	require.NotNil(t, existing)
-	expired := existing.DeepCopy()
-	expired.Spec.Start = metav1.Time{Time: mustTime(t, "2026-11-29T00:00:00Z")}
-	expired.Spec.End = metav1.Time{Time: mustTime(t, "2026-11-30T01:00:00Z")}
-	ctx := utils.ContextWithLogger(t.Context(), testr.New(t))
-	_, err := controller.fleetDBClient.AlertSuppressionRules("hcps", "kubernetes-apps/KubePodNotReady").Replace(ctx, expired, nil)
-	require.NoError(t, err)
-
-	require.NoError(t, controller.reconcileSuppressions(t.Context(), testr.New(t)))
-	require.Empty(t, apr.rules, "rules exist only while a suppression is in-window")
-
-	suppression := listSuppressions(t, controller)[suppressionDocName(t, "hcps", "kubernetes-apps/KubePodNotReady")]
-	condition := metaFindCondition(t, suppression)
-	require.Equal(t, metav1.ConditionFalse, condition.Status)
-	require.Equal(t, "NotInWindow", condition.Reason)
-}
-
-func TestReconcileSuppressionsSkipsUncatalogedRules(t *testing.T) {
-	t.Parallel()
-
-	name := "hcps~kubernetes-apps~KubePodNotReady"
-	controller, apr, _, _, _ := newTestController(t, []any{
-		// No catalog entry for the alert rule: it disappeared upstream and
-		// the cleanup sequence is pending.
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
-	})
-
-	// Seed a stale rendered rule; it must be deleted even though the
-	// suppression is still in-window.
-	rendered := RenderAlertProcessingRule(
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
-		testAMWResourceID, nil, 0)
+	rendered := RenderAlertProcessingRule(testScope, testAlertRule, suppressionSpec(t, nil), testAMWResourceID, nil, 0)
 	apr.rules[*rendered.Name] = rendered
 
-	require.NoError(t, controller.reconcileSuppressions(t.Context(), testr.New(t)))
-	require.Empty(t, apr.rules, "uncataloged alert rules must not be suppressed")
+	require.NoError(t, runSync(t, controller))
 
-	suppression := listSuppressions(t, controller)[suppressionDocName(t, "hcps", "kubernetes-apps/KubePodNotReady")]
-	condition := metaFindCondition(t, suppression)
-	require.Equal(t, "AlertRuleNotCataloged", condition.Reason)
+	require.Empty(t, apr.rules, "a cleared suppression removes its rendered rules")
+	require.Equal(t, []string{shard0}, apr.deleted)
+
+	stored := catalogEntry(t, controller, testScope, testAlertRule)
+	require.Nil(t, stored.Suppression)
+	require.Empty(t, stored.Status.RenderedAPRs)
+	require.Equal(t, stored.Generation, stored.Status.ObservedGeneration)
+	require.Equal(t, "NotDeclared", metaFindCondition(t, stored).Reason)
 }
 
-func TestReconcileSuppressionsCorrectsDriftAndOrphans(t *testing.T) {
+func TestSyncRenderFailureKeepsEntryDirty(t *testing.T) {
 	t.Parallel()
 
-	name := "hcps~kubernetes-apps~KubePodNotReady"
-	controller, apr, groups, _, _ := newTestController(t, []any{
-		fleetcosmosstorage.NewAlertRuleCatalogEntry("hcps", "kubernetes-apps/KubePodNotReady"),
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
+	controller, apr, groups := newTestController(t, []any{
+		suppressedCatalogEntry(t, testScope, testAlertRule, nil),
+	})
+	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
+		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
+	}
+	apr.createError = errors.New("arm write failed")
+
+	err := runSync(t, controller)
+	require.Error(t, err)
+
+	entry := catalogEntry(t, controller, testScope, testAlertRule)
+	condition := metaFindCondition(t, entry)
+	require.Equal(t, metav1.ConditionFalse, condition.Status)
+	require.Equal(t, "RenderFailed", condition.Reason)
+	require.NotEqual(t, entry.Generation, entry.Status.ObservedGeneration,
+		"the observed generation is not advanced on failure; the entry stays dirty for retry")
+}
+
+func TestSyncCorrectsDriftAndShrunkFilters(t *testing.T) {
+	t.Parallel()
+
+	controller, apr, groups := newTestController(t, []any{
+		suppressedCatalogEntry(t, testScope, testAlertRule, func(spec *fleetapi.AlertSuppressionSpec) {
+			spec.Filters = []string{"cluster-one", "cluster-two", "cluster-three", "cluster-four", "cluster-five", "cluster-six"}
+		}),
 	})
 	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
 		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
 	}
 
-	// A drifted rule (someone changed its schedule) and an orphan (a rule
-	// left over from a filter list that shrank) both converge.
-	drifted := RenderAlertProcessingRule(
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
-		testAMWResourceID, nil, 0)
+	// A drifted rule (someone changed its schedule) converges by
+	// re-rendering; a rule the controller does not own is left alone.
+	drifted := RenderAlertProcessingRule(testScope, testAlertRule, suppressionSpec(t, nil), testAMWResourceID, nil, 0)
 	drifted.Properties.Schedule.EffectiveUntil = to.Ptr("2027-01-01T00:00:00")
 	apr.rules[*drifted.Name] = drifted
+	foreign := armalertprocessingrules.AlertProcessingRule{
+		Name:       to.Ptr("someone-elses-rule"),
+		Location:   to.Ptr("Global"),
+		Properties: &armalertprocessingrules.AlertProcessingRuleProperties{},
+	}
+	apr.rules["someone-elses-rule"] = foreign
 
-	orphan := RenderAlertProcessingRule(
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
-		testAMWResourceID, []string{"gone"}, 1)
+	require.NoError(t, runSync(t, controller))
+	require.Len(t, apr.created, 2, "six filters shard across two rules")
+	require.Contains(t, apr.rules, *drifted.Name, "the drifted rule was re-rendered")
+	require.Contains(t, apr.rules, "someone-elses-rule", "rules the controller does not own are left alone")
+
+	// The operator re-declares with a single filter: the shrank filter list
+	// must retire the second shard.
+	shard0 := APRResourceName(testScope, testAlertRule, 0)
+	shard1 := APRResourceName(testScope, testAlertRule, 1)
+	updated := catalogEntry(t, controller, testScope, testAlertRule).DeepCopy()
+	updated.Suppression.Filters = []string{"cluster-one"}
+	updated.Generation++
+	_, err := controller.fleetDBClient.AlertRuleCatalogEntries(testScope).Replace(t.Context(), updated, nil)
+	require.NoError(t, err)
+
+	require.NoError(t, runSync(t, controller))
+
+	require.NotContains(t, apr.rules, shard1, "a shrank filter list retires its surplus shard")
+	require.Equal(t, []string{shard1}, apr.deleted)
+	require.Equal(t, []string{shard0}, catalogEntry(t, controller, testScope, testAlertRule).Status.RenderedAPRs)
+}
+
+func TestCleanupRetiresDisappearedRules(t *testing.T) {
+	t.Parallel()
+
+	controller, apr, groups := newTestController(t, []any{
+		suppressedCatalogEntry(t, testScope, testAlertRule, nil),
+	})
+	// KubePodNotReady is gone: the surviving group no longer carries it.
+	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
+		ruleGroup("kubernetes-apps", testAMWResourceID, "KubeDeploymentNotReady"),
+	}
+
+	shard0 := APRResourceName(testScope, testAlertRule, 0)
+	entry := catalogEntry(t, controller, testScope, testAlertRule)
+	entry.Status.RenderedAPRs = []string{shard0}
+	_, err := controller.fleetDBClient.AlertRuleCatalogEntries(testScope).Replace(t.Context(), entry, nil)
+	require.NoError(t, err)
+	rendered := RenderAlertProcessingRule(testScope, testAlertRule, suppressionSpec(t, nil), testAMWResourceID, nil, 0)
+	apr.rules[*rendered.Name] = rendered
+
+	require.NoError(t, runCleanup(t, controller))
+
+	// The rendered actual state was deleted first, then the entry (with the
+	// suppression declared on it).
+	require.Equal(t, []string{shard0}, apr.deleted)
+	require.NotContains(t, listCatalogEntries(t, controller), suppressionDocName(t, testScope, testAlertRule))
+}
+
+func TestCleanupRetiresRulesOfMissingGroups(t *testing.T) {
+	t.Parallel()
+
+	controller, apr, groups := newTestController(t, []any{
+		fleetcosmosstorage.NewAlertRuleCatalogEntry(testScope, "gone-group/SomeAlert"),
+	})
+	// The rule's group is absent from the region entirely.
+	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
+		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
+	}
+
+	require.NoError(t, runCleanup(t, controller))
+
+	require.Empty(t, listCatalogEntries(t, controller),
+		"entries of rules whose group is gone are retired; cleanup does not create entries")
+	require.Empty(t, apr.deleted, "no APRs were rendered for the retired rule")
+}
+
+func TestCleanupDeletesRulesOfElapsedWindows(t *testing.T) {
+	t.Parallel()
+
+	// The suppression's window elapsed after it was rendered; the entry is
+	// not dirty, so only the cleanup mode removes the rendered rules.
+	entry := suppressedCatalogEntry(t, testScope, testAlertRule, nil)
+	entry.Suppression.Start = metav1.Time{Time: mustTime(t, "2026-11-29T00:00:00Z")}
+	entry.Suppression.End = metav1.Time{Time: mustTime(t, "2026-11-30T01:00:00Z")}
+	entry.Status.ObservedGeneration = entry.Generation
+	shard0 := APRResourceName(testScope, testAlertRule, 0)
+	entry.Status.RenderedAPRs = []string{shard0}
+
+	controller, apr, groups := newTestController(t, []any{entry})
+	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
+		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
+	}
+	rendered := RenderAlertProcessingRule(testScope, testAlertRule, suppressionSpec(t, nil), testAMWResourceID, nil, 0)
+	apr.rules[*rendered.Name] = rendered
+
+	require.NoError(t, runCleanup(t, controller))
+
+	require.Empty(t, apr.rules, "rendered rules exist only while a suppression is in-window")
+	require.Equal(t, []string{shard0}, apr.deleted)
+
+	stored := catalogEntry(t, controller, testScope, testAlertRule)
+	require.Empty(t, stored.Status.RenderedAPRs)
+	require.Equal(t, "NotInWindow", metaFindCondition(t, stored).Reason)
+}
+
+func TestCleanupDeletesOrphanedAPRs(t *testing.T) {
+	t.Parallel()
+
+	controller, apr, groups := newTestController(t, []any{
+		suppressedCatalogEntry(t, testScope, testAlertRule, nil),
+	})
+	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
+		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
+	}
+
+	// An orphan: a rendered rule whose entry does not exist.
+	orphan := RenderAlertProcessingRule(testScope, "kubernetes-apps/GoneRule", suppressionSpec(t, nil), testAMWResourceID, nil, 0)
 	apr.rules[*orphan.Name] = orphan
 
 	// A rule the controller does not own is left alone.
@@ -495,162 +599,11 @@ func TestReconcileSuppressionsCorrectsDriftAndOrphans(t *testing.T) {
 	}
 	apr.rules["someone-elses-rule"] = foreign
 
-	require.NoError(t, controller.reconcileSuppressions(t.Context(), testr.New(t)))
+	require.NoError(t, runCleanup(t, controller))
 
-	require.Len(t, apr.rules, 2, "one re-rendered rule and the untouched foreign rule remain")
-	require.Contains(t, apr.rules, *drifted.Name)
-	require.Contains(t, apr.rules, "someone-elses-rule")
-	require.NotContains(t, apr.rules, *orphan.Name)
-	require.Equal(t, []string{*orphan.Name}, apr.deleted)
-	require.Equal(t, []string{*drifted.Name}, apr.created)
-}
-
-func TestReconcileSuppressionsRenderFailureIsReported(t *testing.T) {
-	t.Parallel()
-
-	name := "hcps~kubernetes-apps~KubePodNotReady"
-	controller, apr, groups, _, _ := newTestController(t, []any{
-		fleetcosmosstorage.NewAlertRuleCatalogEntry("hcps", "kubernetes-apps/KubePodNotReady"),
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
-	})
-	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
-		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
-	}
-	apr.createError = errors.New("arm write failed")
-
-	err := controller.reconcileSuppressions(t.Context(), testr.New(t))
-	require.Error(t, err)
-
-	suppression := listSuppressions(t, controller)[suppressionDocName(t, "hcps", "kubernetes-apps/KubePodNotReady")]
-	condition := metaFindCondition(t, suppression)
-	require.Equal(t, metav1.ConditionFalse, condition.Status)
-	require.Equal(t, "RenderFailed", condition.Reason)
-}
-
-func TestCompensateForwardsSuppressedCatalogedAlerts(t *testing.T) {
-	t.Parallel()
-
-	controller, _, groups, arg, hub := newTestController(t, []any{
-		fleetcosmosstorage.NewAlertRuleCatalogEntry("hcps", "kubernetes-apps/KubePodNotReady"),
-	})
-	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
-		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
-	}
-
-	// Two suppressed fired alerts: one cataloged, one belonging to a rule
-	// outside the catalog.
-	arg.records = []map[string]any{
-		{
-			"alertId": "alert-1",
-			"essentials": map[string]any{
-				"alertRule":        "kubernetes-apps/KubePodNotReady",
-				"severity":         "Sev3",
-				"monitorCondition": "Fired",
-				"signalType":       "Metric",
-				"monitorService":   "Platform",
-				"startDateTime":    "2026-11-30T11:00:00.0000000Z",
-				"targetResource":   "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm",
-				"name":             "alert-1",
-			},
-			"alertContext": map[string]any{"labels": map[string]any{"cluster": "cluster-one"}},
-		},
-		{
-			"alertId":    "alert-2",
-			"essentials": map[string]any{"alertRule": "uncataloged/Rule"},
-		},
-	}
-
-	require.NoError(t, controller.compensate(t.Context(), testr.New(t)))
-
-	require.Len(t, hub.bodies, 1, "only the cataloged alert is forwarded")
-
-	var envelope map[string]any
-	require.NoError(t, json.Unmarshal(hub.bodies[0], &envelope))
-	data := envelope["data"].(map[string]any)
-	essentials := data["essentials"].(map[string]any)
-	require.Equal(t, "alert-1", essentials["alertId"])
-	require.Equal(t, "kubernetes-apps/KubePodNotReady", essentials["alertRule"])
-	require.Equal(t, "Sev3", essentials["severity"])
-	require.Equal(t, "Fired", essentials["monitorCondition"])
-	require.Equal(t, "Platform", essentials["monitoringService"])
-	require.Equal(t, "2026-11-30T11:00:00.0000000Z", essentials["firedDateTime"])
-	require.Equal(t, []any{"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm"}, essentials["alertTargetIDs"])
-	require.Equal(t, map[string]any{"labels": map[string]any{"cluster": "cluster-one"}}, data["alertContext"])
-
-	// The query targets suppressed fired alerts.
-	require.Len(t, arg.queries, 1)
-	require.Contains(t, arg.queries[0], "isSuppressed")
-	require.Contains(t, arg.queries[0], "Fired")
-
-	// A second pass dedups: the alert is not forwarded again.
-	require.NoError(t, controller.compensate(t.Context(), testr.New(t)))
-	require.Len(t, hub.bodies, 1)
-}
-
-func TestCompensateReportsFailures(t *testing.T) {
-	t.Parallel()
-
-	controller, _, _, arg, hub := newTestController(t, []any{
-		fleetcosmosstorage.NewAlertRuleCatalogEntry("hcps", "kubernetes-apps/KubePodNotReady"),
-	})
-	arg.records = []map[string]any{
-		{
-			"alertId":    "alert-1",
-			"essentials": map[string]any{"alertRule": "kubernetes-apps/KubePodNotReady"},
-		},
-	}
-
-	// Make the producer fail by replacing it with a failing fake.
-	controller.eventHub = &failingEventHubProducer{}
-
-	err := controller.compensate(t.Context(), testr.New(t))
-	require.ErrorContains(t, err, "pushing 1 suppressed alert records")
-	require.Empty(t, hub.bodies)
-
-	// The alert is not marked as forwarded, so a later pass retries it.
-	require.False(t, controller.dedup.seen("alert-1", controller.clock.Now()))
-}
-
-func TestCompensateNoopWithoutConfiguration(t *testing.T) {
-	t.Parallel()
-
-	controller, _, _, arg, _ := newTestController(t, nil)
-	controller.eventHub = nil
-	controller.eventHubCfg = eventHubConfig{}
-
-	require.NoError(t, controller.compensate(t.Context(), testr.New(t)))
-	require.Empty(t, arg.queries, "without an event hub the resource graph is not queried")
-}
-
-type failingEventHubProducer struct{}
-
-func (failingEventHubProducer) send(context.Context, [][]byte) error { return errors.New("hub down") }
-func (failingEventHubProducer) close(context.Context) error          { return nil }
-
-func TestSyncOnceRunsAllTasks(t *testing.T) {
-	t.Parallel()
-
-	name := "hcps~kubernetes-apps~KubePodNotReady"
-	controller, apr, groups, arg, hub := newTestController(t, []any{
-		suppressionDocument(t, name, "hcps", "kubernetes-apps/KubePodNotReady", nil),
-	})
-	groups.groups = []armprometheusrulegroups.PrometheusRuleGroupResource{
-		ruleGroup("kubernetes-apps", testAMWResourceID, "KubePodNotReady"),
-	}
-	arg.records = []map[string]any{
-		{
-			"alertId":    "alert-1",
-			"essentials": map[string]any{"alertRule": "kubernetes-apps/KubePodNotReady"},
-		},
-	}
-
-	require.NoError(t, controller.syncOnce(utils.ContextWithLogger(t.Context(), testr.New(t))))
-
-	// The full flow ran: catalog entry created, suppression rendered, and
-	// the suppressed alert compensated.
-	require.Len(t, listCatalog(t, controller), 1)
-	require.Len(t, apr.rules, 1)
-	require.Len(t, hub.bodies, 1)
+	require.NotContains(t, apr.rules, *orphan.Name, "rendered rules no entry claims are deleted")
+	require.Contains(t, apr.rules, "someone-elses-rule", "rules the controller does not own are left alone")
+	require.Equal(t, []string{*orphan.Name}, apr.deleted, "only the orphan is deleted; the dirty entry's rules belong to its sync")
 }
 
 func TestNewControllerValidation(t *testing.T) {
@@ -711,6 +664,7 @@ func TestNewControllerValidation(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, controller.enabled())
 		require.Equal(t, defaultPollInterval, controller.pollInterval)
+		require.Equal(t, defaultCleanupInterval, controller.cleanupInterval)
 		require.Equal(t, "dedicated-apr-rg", controller.aprRG)
 	})
 }
@@ -735,48 +689,20 @@ func TestNormalizeScopesSortsAndValidates(t *testing.T) {
 	require.ErrorContains(t, err, "one subscription")
 }
 
-func TestEHNamespaceFQDN(t *testing.T) {
-	t.Parallel()
-
-	fqdn, err := eventHubNamespaceFQDN("Hcp-Test-Auditlogs-eh", testClientOptions(t).Cloud)
-	require.NoError(t, err)
-	require.Equal(t, "hcp-test-auditlogs-eh.servicebus.windows.net", fqdn)
-
-	_, err = eventHubNamespaceFQDN("ns", unknownCloudConfiguration())
-	require.ErrorContains(t, err, "cannot determine")
-}
-
-func TestForwardedAlertsPrune(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	dedup := newForwardedAlerts()
-	dedup.mark("old", now.Add(-2*dedupTTL))
-	dedup.mark("new", now)
-
-	dedup.prune(now, dedupTTL)
-	require.False(t, dedup.seen("old", now))
-	require.True(t, dedup.seen("new", now))
-}
-
 // helpers
 
-func metaFindCondition(t *testing.T, suppression *fleetapi.AlertSuppressionRule) metav1.Condition {
+func metaFindCondition(t *testing.T, entry *fleetapi.AlertRuleCatalogEntry) metav1.Condition {
 	t.Helper()
-	for _, condition := range suppression.Status.Conditions {
+	for _, condition := range entry.Status.Conditions {
 		if condition.Type == fleetapi.ConditionTypeAlertSuppressionRendered {
 			return condition
 		}
 	}
-	t.Fatalf("suppression has no %s condition", fleetapi.ConditionTypeAlertSuppressionRendered)
+	t.Fatalf("catalog entry has no %s condition", fleetapi.ConditionTypeAlertSuppressionRendered)
 	return metav1.Condition{}
 }
 
 func testClientOptions(t *testing.T) *policy.ClientOptions {
 	t.Helper()
 	return &policy.ClientOptions{Cloud: cloud.AzurePublic}
-}
-
-func unknownCloudConfiguration() cloud.Configuration {
-	return cloud.Configuration{ActiveDirectoryAuthorityHost: "https://login.unknown.example/"}
 }

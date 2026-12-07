@@ -165,23 +165,6 @@ tests:
   - eval_time: 20m
     alertname: AlertSuppressionRuleStuckPastWindow
     exp_alerts: []
-# Test: AlertSuppressionKustoCompensationFailing fires on failures
-- interval: 1m
-  input_series:
-  - series: 'alertsuppression_compensation_failures_total{scope="hcps"}'
-    values: "0+1x25" # one failure per minute
-  alert_rule_test:
-  - eval_time: 20m
-    alertname: AlertSuppressionKustoCompensationFailing
-    exp_alerts:
-    - exp_labels:
-        component: fleet
-        scope: hcps
-        severity: warning
-      exp_annotations:
-        description: 'The alert suppression controller could not keep hcps suppressed alerts flowing to kusto; suppressed alert reporting is impacted.'
-        runbook_url: 'TBD'
-        summary: 'Alert suppression kusto compensation is failing for scope hcps'
 # Test: AlertSuppressionRuleCountNearCap fires above 80% of the cap
 - interval: 1m
   input_series:
@@ -202,7 +185,7 @@ tests:
 # Test: AlertSuppressionApiThrottled fires on throttled requests
 - interval: 1m
   input_series:
-  - series: 'alertsuppression_api_requests_total{api="alertprocessingrules", operation="create", result="throttled"}'
+  - series: 'alertsuppression_api_requests_total{api="alertprocessingrules", operation="create", status_code="429"}'
     values: "0+5x25" # five throttles per minute
   alert_rule_test:
   - eval_time: 20m

@@ -19,10 +19,6 @@
 //     can list the Prometheus rule groups that feed the alert rule catalog.
 //     The write side (alert processing rules) lives in the dedicated
 //     resource group covered by fleet-apr-permissions.bicep.
-//
-// The kusto compensation (Event Hubs Data Sender on the alert events Event
-// Hub) is intentionally not granted here: the compensation is disabled
-// while the admin handlers and the controller are under test.
 
 @description('The name of the Fleet managed identity')
 param fleetMIName string

@@ -126,7 +126,9 @@ type ResourceIDBuilder interface {
 // ancestor of the resource hierarchy — i.e. by stamp name. For top-level
 // resources (nil parent) the resource name itself IS the partition key.
 // List/GetByID with neither a parent nor a resource name to fall back on
-// returns an error. This is the policy used by the fleet container.
+// returns an error. This is the policy used by the fleet container: alert
+// rule catalog entries partition by their alert scope's name the same way,
+// the scope being the root ancestor of their resource hierarchy.
 type FleetPartitionKeyDeriver struct{}
 
 func (FleetPartitionKeyDeriver) PartitionKey(ParentResourceID *azcorearm.ResourceID, resourceName string) (string, error) {
@@ -142,7 +144,7 @@ func (FleetPartitionKeyDeriver) PartitionKey(ParentResourceID *azcorearm.Resourc
 func (FleetPartitionKeyDeriver) PartitionKeyFromObject(obj any) (string, error) {
 	switch obj.(type) {
 	case *fleetapi.Stamp, *fleetapi.ManagementCluster, *fleetapi.DNSClaim,
-		*fleetapi.AlertScope, *fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertSuppressionRule:
+		*fleetapi.AlertRuleCatalogEntry:
 		// only the fleet types live in the fleet container
 	default:
 		return "", fmt.Errorf("fleet partitioning does not apply to %T", obj)

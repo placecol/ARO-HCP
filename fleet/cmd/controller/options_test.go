@@ -27,16 +27,23 @@ import (
 func TestValidate(t *testing.T) {
 	validOptions := func() *RawControllerOptions {
 		return &RawControllerOptions{
-			CloudEnvironment:     "AzurePublicCloud",
-			Region:               "westus3",
-			CosmosURL:            "https://cosmos.example.com",
-			CosmosName:           "fleet-db",
-			ClustersServiceURL:   "https://cs.example.com",
-			KubeNamespace:        "fleet-system",
-			HealthzListenAddress: ":8080",
-			MetricsListenAddress: ":8081",
-			LeaderElectionID:     "fleet-controller",
-			AlertSupPollInterval: time.Minute,
+			CloudEnvironment:        "AzurePublicCloud",
+			Region:                  "westus3",
+			CosmosURL:               "https://cosmos.example.com",
+			CosmosName:              "fleet-db",
+			ClustersServiceURL:      "https://cs.example.com",
+			KubeNamespace:           "fleet-system",
+			HealthzListenAddress:    ":8080",
+			MetricsListenAddress:    ":8081",
+			LeaderElectionID:        "fleet-controller",
+			AlertSupPollInterval:    time.Minute,
+			AlertSupCleanupInterval: time.Hour,
+			AlertSupScopeAMWs: []string{
+				"hcps=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/hcps-test",
+				"services=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/services-test",
+			},
+			AlertSupPromRuleGroupRG: "rules-rg",
+			AlertSupAprRG:           "apr-rg",
 		}
 	}
 
@@ -80,23 +87,9 @@ func TestValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "alert suppression scopes are valid",
-			modify: func(opts *RawControllerOptions) {
-				opts.AlertSupScopeAMWs = []string{
-					"hcps=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/hcps-test",
-					"services=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/services-test",
-				}
-				opts.AlertSupPromRuleGroupRG = "rules-rg"
-				opts.AlertSupAprRG = "apr-rg"
-			},
-		},
-		{
 			name: "alert suppression scopes require both resource groups",
 			modify: func(opts *RawControllerOptions) {
-				opts.AlertSupScopeAMWs = []string{
-					"hcps=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/hcps-test",
-				}
-				opts.AlertSupPromRuleGroupRG = "rules-rg"
+				opts.AlertSupAprRG = ""
 			},
 			wantErr: true,
 		},
@@ -117,18 +110,6 @@ func TestValidate(t *testing.T) {
 				}
 				opts.AlertSupPromRuleGroupRG = "rules-rg"
 				opts.AlertSupAprRG = "apr-rg"
-			},
-			wantErr: true,
-		},
-		{
-			name: "alert suppression event hub flags must be set together",
-			modify: func(opts *RawControllerOptions) {
-				opts.AlertSupScopeAMWs = []string{
-					"hcps=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/hcps-test",
-				}
-				opts.AlertSupPromRuleGroupRG = "rules-rg"
-				opts.AlertSupAprRG = "apr-rg"
-				opts.AlertSupEHName = "metric-alerts"
 			},
 			wantErr: true,
 		},

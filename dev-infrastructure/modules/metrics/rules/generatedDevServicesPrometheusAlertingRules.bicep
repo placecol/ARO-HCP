@@ -1303,7 +1303,7 @@ resource fleet 'Microsoft.AlertsManagement/prometheusRuleGroups@2023-03-01' = {
           summary: 'Alert suppression controller requests to the {{ $labels.api }} API are throttled'
           title: 'Alert suppression controller requests to the {{ $labels.api }} API are throttled'
         }
-        expression: 'sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0'
+        expression: 'sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{status_code="429"}[10m])) > 0'
         for: 'PT10M'
         severity: severityCeiling > 0 ? max(3, severityCeiling) : 3
       }

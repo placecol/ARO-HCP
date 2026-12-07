@@ -35,11 +35,6 @@ const (
 
 	AlertScopeResourceTypeName            = "alertScopes"
 	AlertRuleCatalogEntryResourceTypeName = "alertRuleCatalogEntries"
-	AlertSuppressionRuleResourceTypeName  = "alertSuppressionRules"
-	// AlertSuppressionRuleResourceName is the fixed leaf name of the single
-	// suppression document nested under each alert rule catalog entry: there
-	// is exactly one suppression per alert rule.
-	AlertSuppressionRuleResourceName = "default"
 )
 
 var (
@@ -52,13 +47,9 @@ var (
 
 	ControlPlaneVersionRolloutResourceType = azcorearm.NewResourceType(coreapi.ProviderNamespace, ControlPlaneVersionRolloutResourceTypeName)
 
-	AlertScopeResourceType = azcorearm.NewResourceType(coreapi.ProviderNamespace, AlertScopeResourceTypeName)
 	// AlertRuleCatalogEntryResourceType is the nested type of catalog entries
 	// under an alert scope. The full path (not just the leaf segment) matches
 	// the parsed resource type of the nested resource ID, which is what the
 	// document envelope and list filters key on.
 	AlertRuleCatalogEntryResourceType = azcorearm.NewResourceType(coreapi.ProviderNamespace, AlertScopeResourceTypeName+"/"+AlertRuleCatalogEntryResourceTypeName)
-	// AlertSuppressionRuleResourceType is the nested type of suppression
-	// documents under an alert rule catalog entry.
-	AlertSuppressionRuleResourceType = azcorearm.NewResourceType(coreapi.ProviderNamespace, AlertScopeResourceTypeName+"/"+AlertRuleCatalogEntryResourceTypeName+"/"+AlertSuppressionRuleResourceTypeName)
 )

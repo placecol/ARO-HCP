@@ -23,44 +23,26 @@ import (
 )
 
 // TestDerivePartitionKeyAlertDocuments pins the registry's partition-key
-// policy for the alert document hierarchy: all three types derive the alert
-// scope's name (their root ancestor's name), NOT the provider namespace they
-// were once governed by. This guards the ordered deriver registry against a
-// stale type switch silently claiming the alert types with the wrong key —
-// the mock CRUD and the read-path fallback both consult this registry, so a
+// policy for the alert document hierarchy: catalog entries derive the
+// lowercased name of their root ancestor — the alert scope — exactly like
+// every other fleet document, NOT the provider namespace or the scope's
+// resource ID. This guards the ordered deriver registry against a stale
+// type switch silently claiming the alert types with the wrong key — the
+// mock CRUD and the read-path fallback both consult this registry, so a
 // wrong answer here would validate the wrong partition semantics in every
 // test while production used the real one.
 func TestDerivePartitionKeyAlertDocuments(t *testing.T) {
 	t.Parallel()
 
-	scope, err := fleetapihelpers.ToAlertScopeResourceID("hcps")
-	if err != nil {
-		t.Fatalf("failed to build scope resource ID: %v", err)
-	}
 	entry, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceID("hcps", "kubernetes-apps/KubePodNotReady")
 	if err != nil {
 		t.Fatalf("failed to build entry resource ID: %v", err)
 	}
-	suppression, err := fleetapihelpers.ToAlertSuppressionRuleResourceID("hcps", "kubernetes-apps/KubePodNotReady")
-	if err != nil {
-		t.Fatalf("failed to build suppression resource ID: %v", err)
-	}
 
 	const want = "hcps"
-
-	scopeDoc := &fleetapi.AlertScope{CosmosMetadata: coreapi.CosmosMetadata{ResourceID: scope}}
-	if got := DerivePartitionKey(scopeDoc); got != want {
-		t.Errorf("alert scope: DerivePartitionKey() = %q, want %q", got, want)
-	}
 
 	entryDoc := &fleetapi.AlertRuleCatalogEntry{CosmosMetadata: coreapi.CosmosMetadata{ResourceID: entry}}
 	if got := DerivePartitionKey(entryDoc); got != want {
 		t.Errorf("catalog entry: DerivePartitionKey() = %q, want %q", got, want)
 	}
-
-	suppressionDoc := &fleetapi.AlertSuppressionRule{CosmosMetadata: coreapi.CosmosMetadata{ResourceID: suppression}}
-	if got := DerivePartitionKey(suppressionDoc); got != want {
-		t.Errorf("suppression: DerivePartitionKey() = %q, want %q", got, want)
-	}
-
 }

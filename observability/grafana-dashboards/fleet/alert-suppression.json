@@ -188,8 +188,9 @@
     },
     {
       "id": 3,
-      "type": "timeseries",
+      "type": "table",
       "title": "Active Suppressions",
+      "description": "One row per cataloged alert rule: 1 while its suppression is in-window, 0 otherwise. The gauge is republished during cleanup passes (hourly by default), so each row shows the last value recorded within a 2h lookback.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -206,67 +207,51 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (scope) (alertsuppression_active{cluster=\"$cluster\"})",
-          "legendFormat": "{{scope}}",
-          "refId": "A",
-          "range": true
+          "expr": "last_over_time(alertsuppression_active{cluster=\"$cluster\"}[2h])",
+          "legendFormat": "{{scope}}/{{alert_rule}}",
+          "instant": true,
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "seriesToRows",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "Series": 0,
+              "Value": 1
+            },
+            "renameByName": {
+              "Series": "scope/alertRuleName",
+              "Value": "Active"
+            }
+          }
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "gradientMode": "none",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "insertNulls": false,
-            "lineInterpolation": "linear",
-            "lineWidth": 1,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
           "mappings": [],
           "unit": "short"
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "showHeader": true,
+        "cellHeight": "sm",
+        "sortBy": [
+          {
+            "displayName": "scope/alertRuleName",
+            "desc": false
+          }
+        ]
       }
     },
     {
@@ -631,91 +616,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (api, result) (rate(alertsuppression_api_requests_total{cluster=\"$cluster\"}[15m]))",
-          "legendFormat": "{{api}} {{result}}",
-          "refId": "A",
-          "range": true
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "gradientMode": "none",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "insertNulls": false,
-            "lineInterpolation": "linear",
-            "lineWidth": 1,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "unit": "short"
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 9,
-      "type": "timeseries",
-      "title": "Kusto Compensation Failures (should be 0)",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 32
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (scope) (rate(alertsuppression_compensation_failures_total{cluster=\"$cluster\"}[15m]))",
-          "legendFormat": "{{scope}}",
+          "expr": "sum by (api, status_code) (rate(alertsuppression_api_requests_total{cluster=\"$cluster\"}[15m]))",
+          "legendFormat": "{{api}} {{status_code}}",
           "refId": "A",
           "range": true
         }

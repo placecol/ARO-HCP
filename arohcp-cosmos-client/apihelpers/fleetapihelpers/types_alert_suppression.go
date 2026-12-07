@@ -118,28 +118,3 @@ func ToAlertRuleCatalogEntryResourceIDString(scope, alertRuleName string) (strin
 		scopeID, fleetapi.AlertRuleCatalogEntryResourceTypeName, name,
 	)), nil
 }
-
-// ToAlertSuppressionRuleResourceID constructs the resource ID for an alert
-// suppression rule, a child of the alert rule catalog entry with the fixed
-// leaf name (one suppression per alert rule):
-// /providers/Microsoft.RedHatOpenShift/alertScopes/{scope}/alertRuleCatalogEntries/{alert rule name}/alertSuppressionRules/default
-func ToAlertSuppressionRuleResourceID(scope, alertRuleName string) (*azcorearm.ResourceID, error) {
-	resourceID, err := ToAlertSuppressionRuleResourceIDString(scope, alertRuleName)
-	if err != nil {
-		return nil, err
-	}
-	return azcorearm.ParseResourceID(resourceID)
-}
-
-// ToAlertSuppressionRuleResourceIDString returns the lowercased resource ID
-// string for an alert suppression rule, or an error if the (scope,
-// alertRuleName) pair is not a valid alert document identity.
-func ToAlertSuppressionRuleResourceIDString(scope, alertRuleName string) (string, error) {
-	entryID, err := ToAlertRuleCatalogEntryResourceIDString(scope, alertRuleName)
-	if err != nil {
-		return "", err
-	}
-	return strings.ToLower(path.Join(
-		entryID, fleetapi.AlertSuppressionRuleResourceTypeName, fleetapi.AlertSuppressionRuleResourceName,
-	)), nil
-}

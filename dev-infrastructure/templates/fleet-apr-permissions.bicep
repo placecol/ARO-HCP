@@ -17,8 +17,7 @@
 // (ARO-30656). The controller renders suppression actual state — alert
 // processing rules — into this resource group only, which keeps the blast
 // radius of its write grant limited to the resources it owns. The catalog
-// read side (Monitoring Reader on the regional resource group) and the
-// kusto-compensation Event Hub grant live in
+// read side (Monitoring Reader on the regional resource group) lives in
 // fleet-alertsuppression-permissions.bicep.
 
 @description('The name of the Fleet managed identity')

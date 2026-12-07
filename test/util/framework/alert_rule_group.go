@@ -186,7 +186,6 @@ func (tc *perItOrDescribeTestContext) QueryFiredAlerts(ctx context.Context, amwR
 
 	query := fmt.Sprintf(`alertsmanagementresources
 | where type =~ 'microsoft.alertsmanagement/alerts'
-| where properties.essentials.monitorCondition == 'Fired'
 | where name =~ '%s'
 | project alertId=name, essentials=properties.essentials`, alertRuleName)
 

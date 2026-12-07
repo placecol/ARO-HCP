@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package alertsuppression
+package alertmanagement
 
 import (
 	"context"
@@ -60,24 +60,26 @@ func newTestDB(t *testing.T, withCatalogEntry bool) *fleetcosmosstoragetesting.M
 	return mockDB
 }
 
-func newPutHandler(t *testing.T, withCatalogEntry bool) (*AlertSuppressionRulePutHandler, *fleetcosmosstoragetesting.MockFleetDBClient) {
+func newPutHandler(t *testing.T, withCatalogEntry bool) (*AlertRulePutHandler, *fleetcosmosstoragetesting.MockFleetDBClient) {
 	t.Helper()
 	mockDB := newTestDB(t, withCatalogEntry)
-	return NewAlertSuppressionRulePutHandler(mockDB), mockDB
+	return NewAlertRulePutHandler(mockDB), mockDB
 }
 
-func validPutBody() AlertSuppressionRulePutRequest {
+func validPutBody() AlertRulePutRequest {
 	now := time.Now().UTC()
-	return AlertSuppressionRulePutRequest{
-		Filters: []string{"cluster-two", "cluster-one", "cluster-one"},
-		Jira:    "ARO-1234",
-		Reason:  "Noisy customer during known-issue investigation",
-		Start:   now.Add(-time.Hour),
-		End:     now.Add(24 * time.Hour),
+	return AlertRulePutRequest{
+		Suppression: &AlertRulePutRequestSuppression{
+			Filters: []string{"cluster-two", "cluster-one", "cluster-one"},
+			Jira:    "ARO-1234",
+			Reason:  "Noisy customer during known-issue investigation",
+			Start:   now.Add(-time.Hour),
+			End:     now.Add(24 * time.Hour),
+		},
 	}
 }
 
-func TestAlertSuppressionRulePutHandler(t *testing.T) {
+func TestAlertRulePutHandler(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -85,7 +87,7 @@ func TestAlertSuppressionRulePutHandler(t *testing.T) {
 		scope             string
 		alertRuleName     string
 		wantAlertRuleName string
-		body              *AlertSuppressionRulePutRequest
+		body              *AlertRulePutRequest
 		withCatalogEntry  bool
 		expectedCloud     string
 		expectedError     string
@@ -157,9 +159,9 @@ func TestAlertSuppressionRulePutHandler(t *testing.T) {
 			scope:         testScope,
 			alertRuleName: testAlertRule,
 			name:          "require jira",
-			body: func() *AlertSuppressionRulePutRequest {
+			body: func() *AlertRulePutRequest {
 				body := validPutBody()
-				body.Jira = ""
+				body.Suppression.Jira = ""
 				return &body
 			}(),
 			withCatalogEntry: true,
@@ -170,9 +172,9 @@ func TestAlertSuppressionRulePutHandler(t *testing.T) {
 			scope:         testScope,
 			alertRuleName: testAlertRule,
 			name:          "require reason",
-			body: func() *AlertSuppressionRulePutRequest {
+			body: func() *AlertRulePutRequest {
 				body := validPutBody()
-				body.Reason = ""
+				body.Suppression.Reason = ""
 				return &body
 			}(),
 			withCatalogEntry: true,
@@ -183,10 +185,10 @@ func TestAlertSuppressionRulePutHandler(t *testing.T) {
 			scope:         testScope,
 			alertRuleName: testAlertRule,
 			name:          "reject expired windows",
-			body: func() *AlertSuppressionRulePutRequest {
+			body: func() *AlertRulePutRequest {
 				body := validPutBody()
-				body.Start = time.Now().Add(-48 * time.Hour)
-				body.End = time.Now().Add(-time.Hour)
+				body.Suppression.Start = time.Now().Add(-48 * time.Hour)
+				body.Suppression.End = time.Now().Add(-time.Hour)
 				return &body
 			}(),
 			withCatalogEntry: true,
@@ -197,9 +199,9 @@ func TestAlertSuppressionRulePutHandler(t *testing.T) {
 			scope:         testScope,
 			alertRuleName: testAlertRule,
 			name:          "reject windows longer than the cap",
-			body: func() *AlertSuppressionRulePutRequest {
+			body: func() *AlertRulePutRequest {
 				body := validPutBody()
-				body.End = body.Start.Add(90 * 24 * time.Hour)
+				body.Suppression.End = body.Suppression.Start.Add(90 * 24 * time.Hour)
 				return &body
 			}(),
 			withCatalogEntry: true,
@@ -210,9 +212,9 @@ func TestAlertSuppressionRulePutHandler(t *testing.T) {
 			scope:         testScope,
 			alertRuleName: testAlertRule,
 			name:          "reject end before start",
-			body: func() *AlertSuppressionRulePutRequest {
+			body: func() *AlertRulePutRequest {
 				body := validPutBody()
-				body.End = body.Start.Add(-time.Minute)
+				body.Suppression.End = body.Suppression.Start.Add(-time.Minute)
 				return &body
 			}(),
 			withCatalogEntry: true,
@@ -223,9 +225,9 @@ func TestAlertSuppressionRulePutHandler(t *testing.T) {
 			scope:         testScope,
 			alertRuleName: testAlertRule,
 			name:          "reject empty filters",
-			body: func() *AlertSuppressionRulePutRequest {
+			body: func() *AlertRulePutRequest {
 				body := validPutBody()
-				body.Filters = []string{"", "cluster-one"}
+				body.Suppression.Filters = []string{"", "cluster-one"}
 				return &body
 			}(),
 			withCatalogEntry: true,
@@ -251,7 +253,7 @@ func TestAlertSuppressionRulePutHandler(t *testing.T) {
 				bodyReader = strings.NewReader(string(encoded))
 			}
 
-			path := fmt.Sprintf("/admin/v1/alertsuppressionrules/%s/%s", tt.scope, tt.alertRuleName)
+			path := fmt.Sprintf("/admin/v1/alertrules/%s/%s", tt.scope, tt.alertRuleName)
 			req := httptest.NewRequest(http.MethodPut, path, bodyReader)
 			req.SetPathValue("scope", tt.scope)
 			req.SetPathValue("alertRuleName", tt.alertRuleName)
@@ -272,48 +274,108 @@ func TestAlertSuppressionRulePutHandler(t *testing.T) {
 			require.NoError(t, handlerErr)
 			require.Equal(t, http.StatusOK, recorder.Code)
 
-			var summary AlertSuppressionRuleSummary
-			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &summary))
-			require.Equal(t, testScope, summary.Scope)
+			var rule AlertRule
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &rule))
+			require.Equal(t, testScope, rule.Scope)
 			wantAlertRuleName := tt.wantAlertRuleName
 			if wantAlertRuleName == "" {
 				wantAlertRuleName = tt.alertRuleName
 			}
-			require.Equal(t, wantAlertRuleName, summary.AlertRuleName)
-			require.Equal(t, "ARO-1234", summary.Jira)
+			require.Equal(t, wantAlertRuleName, rule.AlertRuleName)
+			require.NotNil(t, rule.Suppression, "the declared suppression rides on the entry")
+			require.Equal(t, "ARO-1234", rule.Suppression.Jira)
 			// Filters are deduplicated and sorted for stable rendering.
-			require.Equal(t, []string{"cluster-one", "cluster-two"}, summary.Filters)
+			require.Equal(t, []string{"cluster-one", "cluster-two"}, rule.Suppression.Filters)
 		})
 	}
 }
 
-func seedSuppression(t *testing.T, mockDB *fleetcosmosstoragetesting.MockFleetDBClient) *fleetapi.AlertSuppressionRule {
-	t.Helper()
-	ctx := utils.ContextWithLogger(t.Context(), testr.New(t))
-	doc := fleetcosmosstorage.NewAlertSuppressionRule(testScope, testAlertRule)
-	doc.Spec.Jira = "ARO-0000"
-	doc.Spec.Reason = "original"
-	doc.Spec.Start = metav1.Time{Time: time.Now().UTC()}
-	doc.Spec.End = metav1.Time{Time: time.Now().UTC().Add(time.Hour)}
-	created, err := mockDB.AlertSuppressionRules(testScope, testAlertRule).Create(ctx, doc, nil)
-	require.NoError(t, err)
-	return created
+// TestAlertRuleRouteDispatch pins the routing semantics the alertrules
+// routes rely on (the patterns registered in server/admin.go), including
+// the MiddlewareLowercase rewrite: the alert rule name is a trailing
+// multi-segment wildcard, so names containing "/" match in one PathValue.
+func TestAlertRuleRouteDispatch(t *testing.T) {
+	t.Parallel()
+
+	const getPattern = "GET /admin/v1/alertrules/{scope}/{alertRuleName...}"
+	const suppressPattern = "PUT /admin/v1/alertrules/{scope}/{alertRuleName...}"
+
+	suppressPath := ""
+	getPath := ""
+	mux := http.NewServeMux()
+	mux.Handle(getPattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		getPath = r.PathValue("scope") + "|" + r.PathValue("alertRuleName")
+	}))
+	mux.Handle(suppressPattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		suppressPath = r.PathValue("scope") + "|" + r.PathValue("alertRuleName")
+	}))
+
+	// The production chain lowercases the path before matching; mirror it.
+	lower := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			r.URL.Path = strings.ToLower(r.URL.Path)
+			next(w, r)
+		}
+	}
+
+	serve := func(method, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		suppressPath, getPath = "", ""
+		recorder := httptest.NewRecorder()
+		lower(mux.ServeHTTP)(recorder, httptest.NewRequest(method, path, nil))
+		return recorder
+	}
+
+	// A rule name containing "/" matches the wildcard and arrives (lowercased)
+	// in a single PathValue.
+	recorder := serve(http.MethodGet, "/admin/v1/alertrules/hcps/Kubernetes-Apps/KubePodNotReady")
+	require.Equal(t, http.StatusOK, recorder.Code, "multi-segment rule name must match the wildcard route")
+	require.Equal(t, "hcps|kubernetes-apps/kubepodnotready", getPath)
+
+	recorder = serve(http.MethodPut, "/admin/v1/alertrules/hcps/kubernetes-apps/deep/KubePodNotReady")
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, "hcps|kubernetes-apps/deep/kubepodnotready", suppressPath)
 }
 
-func TestAlertSuppressionRulePutHandlerResetsRenderStatus(t *testing.T) {
+// testAlertRuleDocumentName is the encoded catalog entry document name of
+// testAlertRule.
+const testAlertRuleDocumentName = "kubernetes-apps~kubepodnotready"
+
+// seedSuppression declares a suppression on testAlertRule's catalog entry.
+func seedSuppression(t *testing.T, mockDB *fleetcosmosstoragetesting.MockFleetDBClient) *fleetapi.AlertRuleCatalogEntry {
+	t.Helper()
+	ctx := utils.ContextWithLogger(t.Context(), testr.New(t))
+	entry, err := mockDB.AlertRuleCatalogEntries(testScope).Get(ctx, testAlertRuleDocumentName)
+	require.NoError(t, err)
+	updated := entry.DeepCopy()
+	updated.Suppression = &fleetapi.AlertSuppressionSpec{
+		Jira:   "ARO-0000",
+		Reason: "original",
+		Start:  metav1.Time{Time: time.Now().UTC()},
+		End:    metav1.Time{Time: time.Now().UTC().Add(time.Hour)},
+	}
+	stored, err := mockDB.AlertRuleCatalogEntries(testScope).Replace(ctx, updated, nil)
+	require.NoError(t, err)
+	return stored
+}
+
+func TestAlertRulePutHandlerBumpsGeneration(t *testing.T) {
 	t.Parallel()
 
 	handler, mockDB := newPutHandler(t, true)
 	existing := seedSuppression(t, mockDB)
 
-	// Simulate the controller having reported a render status.
+	// Simulate the controller having acted on the current generation and
+	// reported a render status.
 	updated := existing.DeepCopy()
+	updated.Generation = 7
+	updated.Status.ObservedGeneration = 7
 	updated.Status.Conditions = []metav1.Condition{{
 		Type:   fleetapi.ConditionTypeAlertSuppressionRendered,
 		Status: metav1.ConditionTrue,
 		Reason: "Rendered",
 	}}
-	_, err := mockDB.AlertSuppressionRules(testScope, testAlertRule).Replace(utils.ContextWithLogger(t.Context(), testr.New(t)), updated, nil)
+	_, err := mockDB.AlertRuleCatalogEntries(testScope).Replace(utils.ContextWithLogger(t.Context(), testr.New(t)), updated, nil)
 	require.NoError(t, err)
 
 	body := validPutBody()
@@ -321,29 +383,31 @@ func TestAlertSuppressionRulePutHandlerResetsRenderStatus(t *testing.T) {
 	require.NoError(t, err)
 
 	recorder := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPut, "/admin/v1/alertsuppressionrules/"+testScope+"/"+testAlertRule, strings.NewReader(string(encoded)))
+	req := httptest.NewRequest(http.MethodPut, "/admin/v1/alertrules/"+testScope+"/"+testAlertRule, strings.NewReader(string(encoded)))
 	req.SetPathValue("scope", testScope)
 	req.SetPathValue("alertRuleName", testAlertRule)
 	req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
 	require.NoError(t, handler.ServeHTTP(recorder, req))
 	require.Equal(t, http.StatusOK, recorder.Code)
 
-	stored, err := mockDB.AlertSuppressionRules(testScope, testAlertRule).Get(utils.ContextWithLogger(t.Context(), testr.New(t)), fleetapi.AlertSuppressionRuleResourceName)
+	stored, err := mockDB.AlertRuleCatalogEntries(testScope).Get(utils.ContextWithLogger(t.Context(), testr.New(t)), testAlertRuleDocumentName)
 	require.NoError(t, err)
-	require.Empty(t, stored.Status.Conditions, "a new declaration invalidates the previous render status")
-	require.Equal(t, "ARO-1234", stored.Spec.Jira)
+	require.Equal(t, int64(8), stored.Generation, "every declaration bumps the generation")
+	require.Equal(t, int64(7), stored.Status.ObservedGeneration, "the controller owns the observed generation; it now lags")
+	require.Equal(t, "ARO-1234", stored.Suppression.Jira)
+	require.Len(t, stored.Status.Conditions, 1, "the previous render status stays visible until the controller acts on the new generation")
 }
 
-func TestAlertSuppressionRuleGetHandler(t *testing.T) {
+func TestAlertRuleGetHandler(t *testing.T) {
 	t.Parallel()
 
 	t.Run("existing suppression", func(t *testing.T) {
 		t.Parallel()
 		mockDB := newTestDB(t, true)
-		handler := NewAlertSuppressionRuleGetHandler(mockDB)
+		handler := NewAlertRuleGetHandler(mockDB)
 		seedSuppression(t, mockDB)
 
-		req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertsuppressionrules/"+testScope+"/"+testAlertRule, nil)
+		req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertrules/"+testScope+"/"+testAlertRule, nil)
 		req.SetPathValue("scope", testScope)
 		req.SetPathValue("alertRuleName", testAlertRule)
 		req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
@@ -352,18 +416,18 @@ func TestAlertSuppressionRuleGetHandler(t *testing.T) {
 		require.NoError(t, handler.ServeHTTP(recorder, req))
 		require.Equal(t, http.StatusOK, recorder.Code)
 
-		var summary AlertSuppressionRuleSummary
-		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &summary))
-		require.Equal(t, "ARO-0000", summary.Jira)
+		var rule AlertRule
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &rule))
+		require.Equal(t, "ARO-0000", rule.Suppression.Jira)
 	})
 
 	t.Run("mixed case alert rule names resolve case-insensitively", func(t *testing.T) {
 		t.Parallel()
 		mockDB := newTestDB(t, true)
-		handler := NewAlertSuppressionRuleGetHandler(mockDB)
+		handler := NewAlertRuleGetHandler(mockDB)
 		seedSuppression(t, mockDB)
 
-		req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertsuppressionrules/"+testScope+"/Kubernetes-Apps/KubePodNotReady", nil)
+		req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertrules/"+testScope+"/"+"Kubernetes-Apps/KubePodNotReady", nil)
 		req.SetPathValue("scope", testScope)
 		req.SetPathValue("alertRuleName", "Kubernetes-Apps/KubePodNotReady")
 		req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
@@ -373,11 +437,29 @@ func TestAlertSuppressionRuleGetHandler(t *testing.T) {
 		require.Equal(t, http.StatusOK, recorder.Code)
 	})
 
-	t.Run("missing suppression returns 404", func(t *testing.T) {
+	t.Run("entry without a suppression returns 200 with a null suppression", func(t *testing.T) {
 		t.Parallel()
-		handler := NewAlertSuppressionRuleGetHandler(newTestDB(t, true))
+		handler := NewAlertRuleGetHandler(newTestDB(t, true))
 
-		req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertsuppressionrules/"+testScope+"/"+testAlertRule, nil)
+		req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertrules/"+testScope+"/"+testAlertRule, nil)
+		req.SetPathValue("scope", testScope)
+		req.SetPathValue("alertRuleName", testAlertRule)
+		req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
+		recorder := httptest.NewRecorder()
+
+		require.NoError(t, handler.ServeHTTP(recorder, req))
+		require.Equal(t, http.StatusOK, recorder.Code)
+
+		var rule AlertRule
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &rule))
+		require.Nil(t, rule.Suppression, "a cataloged but unsuppressed rule is readable")
+	})
+
+	t.Run("uncataloged alert rule returns 404", func(t *testing.T) {
+		t.Parallel()
+		handler := NewAlertRuleGetHandler(newTestDB(t, false))
+
+		req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertrules/"+testScope+"/"+testAlertRule, nil)
 		req.SetPathValue("scope", testScope)
 		req.SetPathValue("alertRuleName", testAlertRule)
 		req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
@@ -388,19 +470,18 @@ func TestAlertSuppressionRuleGetHandler(t *testing.T) {
 		var cloudErr *coreapi.CloudError
 		require.True(t, errors.As(handlerErr, &cloudErr))
 		require.Equal(t, http.StatusNotFound, cloudErr.StatusCode)
-		require.Contains(t, cloudErr.Message, testAlertRule, "the 404 names the missing suppression")
-		require.Contains(t, cloudErr.Message, testScope, "the 404 names the missing scope")
+		require.Contains(t, cloudErr.Message, "not in the alert rule catalog", "the 404 names the missing catalog entry")
 	})
 }
 
-func TestAlertSuppressionRuleListHandler(t *testing.T) {
+func TestAlertRuleListHandler(t *testing.T) {
 	t.Parallel()
 
 	mockDB := newTestDB(t, true)
-	handler := NewAlertSuppressionRuleListHandler(mockDB)
+	handler := NewAlertRuleListHandler(mockDB)
 	seedSuppression(t, mockDB)
 
-	req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertsuppressionrules/"+testScope, nil)
+	req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertrules/"+testScope, nil)
 	req.SetPathValue("scope", testScope)
 	req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
 	recorder := httptest.NewRecorder()
@@ -408,17 +489,27 @@ func TestAlertSuppressionRuleListHandler(t *testing.T) {
 	require.NoError(t, handler.ServeHTTP(recorder, req))
 	require.Equal(t, http.StatusOK, recorder.Code)
 
-	var response AlertSuppressionRuleListResponse
+	// The list returns the scope's entire catalog, not just suppressed
+	// rules; each entry carries its optional suppression.
+	var response AlertRuleListResponse
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
-	require.Len(t, response.Value, 1)
+	require.Len(t, response.Value, 3, "every cataloged alert rule is listed")
+	suppressed := 0
+	for _, rule := range response.Value {
+		if rule.Suppression != nil {
+			suppressed++
+			require.Equal(t, "ARO-0000", rule.Suppression.Jira)
+		}
+	}
+	require.Equal(t, 1, suppressed, "exactly one rule carries a suppression")
 }
 
-func TestAlertSuppressionRuleListHandlerRejectsUnknownScope(t *testing.T) {
+func TestAlertRuleListHandlerRejectsUnknownScope(t *testing.T) {
 	t.Parallel()
 
-	handler := NewAlertSuppressionRuleListHandler(newTestDB(t, true))
+	handler := NewAlertRuleListHandler(newTestDB(t, true))
 
-	req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertsuppressionrules/unknown", nil)
+	req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertrules/unknown", nil)
 	req.SetPathValue("scope", "unknown")
 	req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
 	recorder := httptest.NewRecorder()
@@ -431,43 +522,6 @@ func TestAlertSuppressionRuleListHandlerRejectsUnknownScope(t *testing.T) {
 	require.Contains(t, cloudErr.Message, "must one of")
 }
 
-func TestAlertSuppressionRuleDeleteHandler(t *testing.T) {
-	t.Parallel()
-
-	t.Run("existing suppression returns 204", func(t *testing.T) {
-		t.Parallel()
-		mockDB := newTestDB(t, true)
-		handler := NewAlertSuppressionRuleDeleteHandler(mockDB)
-		seedSuppression(t, mockDB)
-
-		req := httptest.NewRequest(http.MethodDelete, "/admin/v1/alertsuppressionrules/"+testScope+"/"+testAlertRule, nil)
-		req.SetPathValue("scope", testScope)
-		req.SetPathValue("alertRuleName", testAlertRule)
-		req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
-		recorder := httptest.NewRecorder()
-
-		require.NoError(t, handler.ServeHTTP(recorder, req))
-		require.Equal(t, http.StatusNoContent, recorder.Code)
-
-		_, err := mockDB.AlertSuppressionRules(testScope, testAlertRule).Get(utils.ContextWithLogger(t.Context(), testr.New(t)), fleetapi.AlertSuppressionRuleResourceName)
-		require.Error(t, err, "the desired state is deleted; the controller clears the rendered actual state")
-	})
-
-	t.Run("absent suppression is still 204", func(t *testing.T) {
-		t.Parallel()
-		handler := NewAlertSuppressionRuleDeleteHandler(newTestDB(t, true))
-
-		req := httptest.NewRequest(http.MethodDelete, "/admin/v1/alertsuppressionrules/"+testScope+"/"+testAlertRule, nil)
-		req.SetPathValue("scope", testScope)
-		req.SetPathValue("alertRuleName", testAlertRule)
-		req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
-		recorder := httptest.NewRecorder()
-
-		require.NoError(t, handler.ServeHTTP(recorder, req))
-		require.Equal(t, http.StatusNoContent, recorder.Code)
-	})
-}
-
 func TestValidatePutRequestTimeBoundaries(t *testing.T) {
 	t.Parallel()
 
@@ -475,18 +529,66 @@ func TestValidatePutRequestTimeBoundaries(t *testing.T) {
 
 	// A window ending exactly now is already expired.
 	body := validPutBody()
-	body.Start = now.Add(-time.Hour)
-	body.End = now
-	err := validatePutRequest(body, now)
+	body.Suppression.Start = now.Add(-time.Hour)
+	body.Suppression.End = now
+	err := validatePutRequest(*body.Suppression, now)
 	require.ErrorContains(t, err, "future")
 
 	// The maximum window is accepted; one second more is rejected.
-	body.End = body.Start.Add(maxSuppressionWindow)
-	require.NoError(t, validatePutRequest(body, now))
-	body.End = body.Start.Add(maxSuppressionWindow + time.Second)
-	require.ErrorContains(t, validatePutRequest(body, now), "at most")
+	body.Suppression.End = body.Suppression.Start.Add(maxSuppressionWindow)
+	require.NoError(t, validatePutRequest(*body.Suppression, now))
+	body.Suppression.End = body.Suppression.Start.Add(maxSuppressionWindow + time.Second)
+	require.ErrorContains(t, validatePutRequest(*body.Suppression, now), "at most")
 }
 
 func ptrOf[T any](v T) *T {
 	return &v
+}
+
+func TestAlertRulePutHandlerNullSuppressionClears(t *testing.T) {
+	t.Parallel()
+
+	mockDB := newTestDB(t, true)
+	handler := NewAlertRulePutHandler(mockDB)
+	existing := seedSuppression(t, mockDB)
+
+	// Simulate the controller having reported a render status.
+	updated := existing.DeepCopy()
+	updated.Status.Conditions = []metav1.Condition{{
+		Type:   fleetapi.ConditionTypeAlertSuppressionRendered,
+		Status: metav1.ConditionTrue,
+		Reason: "Rendered",
+	}}
+	_, err := mockDB.AlertRuleCatalogEntries(testScope).Replace(utils.ContextWithLogger(t.Context(), testr.New(t)), updated, nil)
+	require.NoError(t, err)
+
+	encoded, err := json.Marshal(AlertRulePutRequest{Suppression: nil})
+	require.NoError(t, err)
+
+	recorder := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/admin/v1/alertrules/"+testScope+"/"+testAlertRule, strings.NewReader(string(encoded)))
+	req.SetPathValue("scope", testScope)
+	req.SetPathValue("alertRuleName", testAlertRule)
+	req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
+	require.NoError(t, handler.ServeHTTP(recorder, req))
+	require.Equal(t, http.StatusOK, recorder.Code)
+
+	// The response reports the entry with a null suppression.
+	var rule AlertRule
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &rule))
+	require.Nil(t, rule.Suppression, "the cleared entry carries no suppression")
+
+	// The stored entry survives with no suppression; the generation bump is
+	// the controller's signal to remove the rendered rules.
+	stored, err := mockDB.AlertRuleCatalogEntries(testScope).Get(utils.ContextWithLogger(t.Context(), testr.New(t)), testAlertRuleDocumentName)
+	require.NoError(t, err, "the catalog entry survives; the controller owns it")
+	require.Nil(t, stored.Suppression, "the suppression is cleared")
+	require.Equal(t, existing.Generation+1, stored.Generation, "clearing bumps the generation")
+
+	// Clearing an already-clear entry is an idempotent no-op.
+	second := httptest.NewRequest(http.MethodPut, "/admin/v1/alertrules/"+testScope+"/"+testAlertRule, strings.NewReader(string(encoded)))
+	second.SetPathValue("scope", testScope)
+	second.SetPathValue("alertRuleName", testAlertRule)
+	second = second.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
+	require.NoError(t, handler.ServeHTTP(httptest.NewRecorder(), second))
 }

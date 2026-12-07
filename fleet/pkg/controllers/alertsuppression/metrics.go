@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -25,14 +27,15 @@ import (
 	"k8s.io/component-base/metrics/legacyregistry"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	azcorearm "github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 )
 
 // Reconcile task names, used as the "task" label of the reconcile metrics.
+// Each corresponds to one reconcile mode; a task fires once per mode run.
 const (
-	taskCatalog       = "catalog"
+	taskSync          = "sync"
 	taskCleanup       = "cleanup"
-	taskRender        = "render"
-	taskCompensation  = "compensation"
 	taskResultSuccess = "success"
 	taskResultError   = "error"
 )
@@ -85,8 +88,8 @@ var (
 		[]string{"scope"},
 	)
 
-	// reconcileTotal counts reconcile outcomes per task (catalog / cleanup /
-	// render / compensation).
+	// reconcileTotal counts reconcile outcomes per task (load / reconcile /
+	// finalize).
 	reconcileTotal = promauto.With(legacyregistry.Registerer()).NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "alertsuppression_reconcile_total",
@@ -109,33 +112,37 @@ var (
 		[]string{"task", "error_class"},
 	)
 
-	// reconcileDuration measures reconcile latency per task.
+	// reconcileDuration measures reconcile latency per task. Buckets must
+	// not use the Prometheus defaults (max 10s): the hourly cleanup task
+	// walks the whole alert rule catalog with per-rule Azure API calls,
+	// so a single cleanup pass can run well past 10s. Observations beyond
+	// the top bucket would land in +Inf and hide the true p99, so the
+	// buckets here extend to cover cleanup-scale durations while keeping
+	// fine granularity at sync-scale durations (sync runs every poll
+	// interval and is expected to stay in the low seconds).
 	reconcileDuration = promauto.With(legacyregistry.Registerer()).NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name: "alertsuppression_reconcile_duration_seconds",
 			Help: "Duration of alert suppression reconcile tasks.",
+			Buckets: []float64{
+				0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600,
+			},
 		},
 		[]string{"task"},
 	)
 
-	// apiRequestsTotal counts ARM and Azure Resource Graph API calls issued
-	// by the controller, including throttled (429) responses.
+	// apiRequestsTotal counts Azure API request attempts issued by the
+	// controller's clients — each retried attempt included — recorded by
+	// HTTP status code (see apiRequestPolicy) so dashboards can distinguish
+	// benign outcomes (404 on a first-render get or an already-absent
+	// delete, 429 throttling absorbed by the retry policy) from real
+	// failures.
 	apiRequestsTotal = promauto.With(legacyregistry.Registerer()).NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "alertsuppression_api_requests_total",
-			Help: "Total number of Azure API requests issued by the alert suppression controller.",
+			Help: "Total number of Azure API request attempts issued by the alert suppression controller, by HTTP status code.",
 		},
-		[]string{"api", "operation", "result"},
-	)
-
-	// compensationFailures counts suppressed fired alerts the controller
-	// could not keep flowing to kusto (APR mechanism only).
-	compensationFailures = promauto.With(legacyregistry.Registerer()).NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "alertsuppression_compensation_failures_total",
-			Help: "Suppressed alerts the alert suppression controller could not keep flowing to kusto.",
-		},
-		[]string{"scope"},
+		[]string{"api", "operation", "status_code"},
 	)
 )
 
@@ -143,29 +150,95 @@ var (
 const (
 	apiAlertProcessingRules = "alertprocessingrules"
 	apiPrometheusRuleGroups = "prometheusrulegroups"
-	apiResourceGraph        = "resourcegraph"
-	apiEventHub             = "eventhub"
 
 	operationList   = "list"
+	operationGet    = "get"
 	operationCreate = "create"
 	operationDelete = "delete"
-	operationQuery  = "query"
-	operationSend   = "send"
 )
 
-// recordAPIRequest records the outcome of one Azure API call. Throttled
-// responses are distinguished so reconcile falling behind Azure rate limits
-// is observable (see the AlertSuppressionApiThrottled alert).
-func recordAPIRequest(apiName, operation string, err error) {
-	result := "ok"
-	if err != nil {
-		result = "error"
-		var respErr *azcore.ResponseError
-		if errors.As(err, &respErr) && respErr.StatusCode == http.StatusTooManyRequests {
-			result = "throttled"
-		}
+// recordAPIRequest records one Azure API request attempt by its HTTP
+// status code, so the Azure API Request Rate dashboard shows what ARM
+// actually returned (200, 404, 429, ...) rather than a generic ok/error.
+// Attempts that fail without an HTTP response (network errors,
+// cancellations) are recorded as no_response.
+func recordAPIRequest(apiName, operation string, resp *http.Response) {
+	result := "no_response"
+	if resp != nil {
+		result = strconv.Itoa(resp.StatusCode)
 	}
 	apiRequestsTotal.WithLabelValues(apiName, operation, result).Inc()
+}
+
+// apiRequestPolicy is an azcore per-retry pipeline policy that records
+// every Azure API request attempt the controller's clients issue, so the
+// API request metric is maintained consistently without per-call-site
+// telemetry in the reconcile logic. Because it sits inside the retry
+// loop, what it counts matches what ARM sees: retried attempts are each
+// recorded — including 429s the retry policy absorbs — as are outcomes
+// the SDK otherwise swallows, like the 404 of an idempotent delete.
+type apiRequestPolicy struct{}
+
+// Do implements policy.Policy.
+func (apiRequestPolicy) Do(req *policy.Request) (*http.Response, error) {
+	api, operation := classifyAPIRequest(req.Raw())
+	resp, err := req.Next()
+	recordAPIRequest(api, operation, resp)
+	return resp, err
+}
+
+// withAPIRequestPolicy returns ARM client options carrying clientOptions
+// plus the API request policy, installed per-retry. The options are
+// copied; the caller's struct — shared across clients — is not mutated.
+func withAPIRequestPolicy(clientOptions *policy.ClientOptions) *azcorearm.ClientOptions {
+	options := azcorearm.ClientOptions{ClientOptions: *clientOptions}
+	options.PerRetryPolicies = make([]policy.Policy, len(clientOptions.PerRetryPolicies), len(clientOptions.PerRetryPolicies)+1)
+	copy(options.PerRetryPolicies, clientOptions.PerRetryPolicies)
+	options.PerRetryPolicies = append(options.PerRetryPolicies, apiRequestPolicy{})
+	return &options
+}
+
+// classifyAPIRequest derives the metric's api and operation labels from
+// the request line. Both clients talk to the Microsoft.AlertsManagement
+// provider, so the resource type path segment identifies the API; the
+// HTTP method plus whether the path addresses one resource or its
+// collection identifies the operation. Unrecognized requests (e.g.
+// resource provider registration) keep a bounded "other" api label with
+// the lowercased method as the operation.
+func classifyAPIRequest(req *http.Request) (api, operation string) {
+	api = "other"
+	operation = strings.ToLower(req.Method)
+
+	// Request paths address one resource or its collection:
+	// /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.AlertsManagement/<type>[/{name}]
+	segments := strings.Split(strings.Trim(req.URL.Path, "/"), "/")
+	for i := 0; i+2 < len(segments); i++ {
+		if !strings.EqualFold(segments[i], "providers") {
+			continue
+		}
+		resourceType := segments[i+1] + "/" + segments[i+2]
+		switch {
+		case strings.EqualFold(resourceType, "microsoft.alertsmanagement/actionrules"):
+			api = apiAlertProcessingRules
+		case strings.EqualFold(resourceType, "microsoft.alertsmanagement/prometheusrulegroups"):
+			api = apiPrometheusRuleGroups
+		}
+		switch req.Method {
+		case http.MethodGet:
+			// A trailing resource name addresses one resource; its
+			// absence addresses the collection.
+			operation = operationList
+			if i+3 < len(segments) {
+				operation = operationGet
+			}
+		case http.MethodPut, http.MethodPatch:
+			operation = operationCreate
+		case http.MethodDelete:
+			operation = operationDelete
+		}
+		return api, operation
+	}
+	return api, operation
 }
 
 // errorClass classifies a reconcile error into a bounded set of dashboard-

@@ -32,7 +32,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/kusto"
 
-	"github.com/Azure/ARO-HCP/admin/server/handlers/alertsuppression"
+	"github.com/Azure/ARO-HCP/admin/server/handlers/alertmanagement"
 	"github.com/Azure/ARO-HCP/admin/server/handlers/cosmosdump"
 	"github.com/Azure/ARO-HCP/admin/server/handlers/hcp"
 	breakglasshandlers "github.com/Azure/ARO-HCP/admin/server/handlers/hcp/breakglass"
@@ -179,14 +179,14 @@ func NewAdminAPI(
 	// suppression mechanism by that controller. These routes need only the
 	// fleet CosmosDB client — the Admin API holds no Azure or ICM
 	// suppression permission.
-	middlewareMux.Handle("GET /admin/v1/alertsuppressionrules/{scope}",
-		errorutils.ReportError(alertsuppression.NewAlertSuppressionRuleListHandler(fleetDBClient).ServeHTTP))
-	middlewareMux.Handle("GET /admin/v1/alertsuppressionrules/{scope}/{alertRuleName...}",
-		errorutils.ReportError(alertsuppression.NewAlertSuppressionRuleGetHandler(fleetDBClient).ServeHTTP))
-	middlewareMux.Handle("PUT /admin/v1/alertsuppressionrules/{scope}/{alertRuleName...}",
-		errorutils.ReportError(alertsuppression.NewAlertSuppressionRulePutHandler(fleetDBClient).ServeHTTP))
-	middlewareMux.Handle("DELETE /admin/v1/alertsuppressionrules/{scope}/{alertRuleName...}",
-		errorutils.ReportError(alertsuppression.NewAlertSuppressionRuleDeleteHandler(fleetDBClient).ServeHTTP))
+	// Alert rule routes. The alert rule name may contain any number of "/"
+	// separators, so it is a trailing multi-segment wildcard.
+	middlewareMux.Handle("GET /admin/v1/alertrules/{scope}",
+		errorutils.ReportError(alertmanagement.NewAlertRuleListHandler(fleetDBClient).ServeHTTP))
+	middlewareMux.Handle("GET /admin/v1/alertrules/{scope}/{alertRuleName...}",
+		errorutils.ReportError(alertmanagement.NewAlertRuleGetHandler(fleetDBClient).ServeHTTP))
+	middlewareMux.Handle("PUT /admin/v1/alertrules/{scope}/{alertRuleName...}",
+		errorutils.ReportError(alertmanagement.NewAlertRulePutHandler(fleetDBClient).ServeHTTP))
 
 	// Top-level mux (healthz bypasses all middleware)
 	apiMux := http.NewServeMux()

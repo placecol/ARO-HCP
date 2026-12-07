@@ -25,59 +25,54 @@ import (
 // state (alert processing rules in the regional resource group).
 const ConditionTypeAlertSuppressionRendered = "Rendered"
 
-// AlertScope is a top-level document in the Fleet container representing one
-// configured AMW scope (e.g. "hcps" or "services") — the regional Azure
-// Monitor Workspace whose alert rules the alert suppression controller
-// catalogs and suppresses. The alert suppression controller is the sole
-// writer: it ensures one document per configured scope.
-//
-// AlertScope is the root of the alert document hierarchy and the partition
-// root for it: the scope's name is the partition key for the scope document
-// itself, its alert rule catalog entries, and their suppression documents
-// (see FleetPartitionKeyDeriver), so everything belonging to one scope
-// co-locates in a single partition.
-// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
-type AlertScope struct {
-	coreapi.CosmosMetadata `json:"cosmosMetadata"`
-
-	// Status contains the observed scope content.
-	Status AlertScopeStatus `json:"status"`
-}
-
-// AlertScopeStatus contains the scope's configuration as observed by the
-// alert suppression controller.
-type AlertScopeStatus struct {
-	// AMWResourceID is the fully qualified resource ID of the regional
-	// Azure Monitor Workspace the scope refers to. Alert rules are
-	// discovered and suppressions rendered against this workspace.
-	// Written by: AlertSuppressionController
-	AMWResourceID string `json:"amwResourceID"`
-}
-
 // AlertRuleCatalogEntry is a document in the Fleet container recording one
 // alert rule discovered on one of the region's Azure Monitor Workspaces. It
 // is the known source of truth the Admin API validates
 // operator-supplied suppressions against, so every suppression is scoped to a
 // single known alert rule. The alert suppression controller is the sole
-// writer: it polls the Prometheus rule groups scoped to each configured
-// workspace and renders the observed alert rules into these documents.
+// writer of Status: it polls the Prometheus rule groups scoped to each
+// configured workspace and renders the observed alert rules into these
+// documents. The Admin API is the sole writer of Suppression: operators
+// declare (and clear) the suppression desired state through it.
 //
-// The document is a child of the AlertScope for its scope, named by the
-// encoded alert rule name, and shares the scope's partition:
-// /providers/Microsoft.RedHatOpenShift/alertScopes/{scope}/alertRuleCatalogEntries/{alert rule name}.
-// The pair (Status.Scope, Status.AlertRuleName) is the join key between the
-// catalog and AlertSuppressionRule documents.
+// The document is a child of the alert scope's resource path, named by the
+// encoded alert rule name. The scope's name is the partition key of the
+// entry — the root ancestor of its resource hierarchy, per the fleet
+// container's top-level-name partitioning (see FleetPartitionKeyDeriver) —
+// so everything belonging to one scope co-locates in a single partition.
+// The pair (Status.Scope, Status.AlertRuleName) is the document's identity
+// and the join key the controller and the Admin API share.
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 type AlertRuleCatalogEntry struct {
 	coreapi.CosmosMetadata `json:"cosmosMetadata"`
+
+	// Generation is bumped by every Admin API write of the Suppression
+	// member (declare, re-declare, clear). The controller records the
+	// generation it has acted on in Status.ObservedGeneration; the two
+	// differing marks the entry as needing (re-)rendering.
+	// Written by: Admin API PUT AlertRule (Suppress)
+	Generation int64 `json:"generation"`
+
+	// Suppression is the operator-declared desired state for suppressing
+	// this alert rule's notifications, or nil when the rule is not
+	// suppressed. Suppressed alerts keep firing and stay visible in Azure
+	// Monitor; the controller reconciles this desired state into actual
+	// state — alert processing rules that remove action groups for matching
+	// alerts — which only exists while the suppression is in-window.
+	// Written by: Admin API PUT AlertRule (Suppress, including the null
+	// clear)
+	//
+	// +optional
+	Suppression *AlertSuppressionSpec `json:"suppression,omitempty"`
 
 	// Status contains the observed catalog entry content.
 	Status AlertRuleCatalogEntryStatus `json:"status"`
 }
 
 // AlertRuleCatalogEntryStatus contains the decoded identity of a cataloged
-// alert rule. The pair (Scope, AlertRuleName) is the join key between the
-// catalog and AlertSuppressionRule documents.
+// alert rule and the reconciliation state of its suppression. The pair
+// (Scope, AlertRuleName) is the document's identity and the join key the
+// controller and the Admin API share.
 type AlertRuleCatalogEntryStatus struct {
 	// Scope identifies the regional Azure Monitor Workspace the alert rule
 	// was discovered in (e.g. "hcps" or "services"). Alert rules are
@@ -92,51 +87,39 @@ type AlertRuleCatalogEntryStatus struct {
 	// rendered alert processing rule matches on.
 	// Written by: AlertSuppressionController
 	AlertRuleName string `json:"alertRuleName"`
+
+	// ObservedGeneration is the entry Generation the controller has last
+	// acted on (rendered or removed actual state for). It lags Generation
+	// between an Admin API write and the next reconcile; the two differing
+	// is the controller's work signal.
+	// Written by: AlertSuppressionController
+	ObservedGeneration int64 `json:"observedGeneration"`
+
+	// RenderedAPRs is the inventory of alert processing rule names the
+	// controller has rendered for this entry's current suppression. It
+	// drives targeted GETs and deletions (for example when a filter list
+	// shrinks) without listing the whole resource group.
+	// Written by: AlertSuppressionController
+	//
+	// +optional
+	RenderedAPRs []string `json:"renderedAPRs,omitempty"`
+
+	// Conditions tracks the reconciliation of the suppression into actual
+	// state. Known condition types: "Rendered" — True while the controller
+	// has rendered the in-window suppression into the suppression
+	// mechanism.
+	// Written by: AlertSuppressionController
+	//
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// AlertSuppressionRule is a document in the Fleet container holding
-// operator-declared desired state for the suppression of one alert rule's
-// notifications. Operators declare intent through the Admin API (Geneva
-// Actions invocation path); the Admin API validates the request against the
-// alert rule catalog and writes this document. The alert suppression
-// controller reconciles the desired state into actual state — alert
-// processing rules that remove action groups for matching alerts — which
-// only exists while the suppression is in-window.
-//
-// Suppressed alerts keep firing and stay visible in Azure Monitor; the
-// controller compensates the removed Event Hub flow so their data still
-// reaches kusto downstream.
-//
-// The document is a child of the AlertRuleCatalogEntry for its alert rule,
-// with the fixed leaf name AlertSuppressionRuleResourceName ("default"): there
-// is exactly one suppression per alert rule. It shares the alert scope's
-// partition (see FleetPartitionKeyDeriver):
-// /providers/Microsoft.RedHatOpenShift/alertScopes/{scope}/alertRuleCatalogEntries/{alert rule name}/alertSuppressionRules/default.
-// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
-type AlertSuppressionRule struct {
-	coreapi.CosmosMetadata `json:"cosmosMetadata"`
-
-	Spec   AlertSuppressionRuleSpec   `json:"spec"`
-	Status AlertSuppressionRuleStatus `json:"status"`
-}
-
-// AlertSuppressionRuleSpec contains the desired state of a suppression. The
+// AlertSuppressionSpec contains the desired state of a suppression of one
+// alert rule's notifications, carried on the alert rule's catalog entry. The
 // Admin API is the sole writer of this section; the controller never
-// modifies it (it deletes whole documents during cleanup of alert rules that
-// disappeared upstream).
-type AlertSuppressionRuleSpec struct {
-	// Scope identifies the regional Azure Monitor Workspace whose alerts the
-	// suppression silences. Must match a scope in the alert rule catalog.
-	// Written by: Admin API PUT AlertSuppressionRule
-	Scope string `json:"scope"`
-
-	// AlertRuleName is the fully qualified Azure Monitor alert rule name
-	// (for example "<rule group>/<alert name>") being suppressed; it may
-	// contain any number of "/" separators. Must exist in the alert rule
-	// catalog, so every suppression is scoped to a single alert rule.
-	// Written by: Admin API PUT AlertSuppressionRule
-	AlertRuleName string `json:"alertRuleName"`
-
+// modifies it (it deletes whole catalog entries during cleanup of alert
+// rules that disappeared upstream, which retires the suppression with it).
+type AlertSuppressionSpec struct {
 	// Filters narrows the suppression to alerts whose alert context
 	// contains one of these substrings (e.g. cluster IDs). An empty list
 	// suppresses every instance of the named alert rule.
@@ -163,16 +146,4 @@ type AlertSuppressionRuleSpec struct {
 	// removes rendered rules once the window elapses.
 	// Written by: Admin API PUT AlertSuppressionRule
 	End metav1.Time `json:"end"`
-}
-
-// AlertSuppressionRuleStatus contains the observed state of a suppression.
-type AlertSuppressionRuleStatus struct {
-	// Conditions tracks the reconciliation of the suppression into actual
-	// state. Known condition types: "Rendered" — True while the controller
-	// has rendered the in-window suppression into the suppression
-	// mechanism.
-	// Written by: AlertSuppressionController
-	//
-	// +optional
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }

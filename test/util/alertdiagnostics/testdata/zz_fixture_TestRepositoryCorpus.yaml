@@ -1671,14 +1671,14 @@
   group: fleet
   alert: AlertSuppressionApiThrottled
   occurrence: 1
-  input: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+  input: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{status_code="429"}[10m])) > 0
   plan:
-    expression: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+    expression: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{status_code="429"}[10m])) > 0
     conditions:
-      - expression: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+      - expression: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{status_code="429"}[10m])) > 0
         path: root
         queries:
-          - expression: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{result="throttled"}[10m]))
+          - expression: sum by (api, cluster, region) (rate(alertsuppression_api_requests_total{status_code="429"}[10m]))
             role: signal
         thresholds:
           - operator: '>'
@@ -7541,15 +7541,15 @@
   occurrence: 1
   input: |
     sum by (api, cluster) (
-      rate(alertsuppression_api_requests_total{result="throttled"}[10m])
+      rate(alertsuppression_api_requests_total{status_code="429"}[10m])
     ) > 0
   plan:
-    expression: sum by (api, cluster) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+    expression: sum by (api, cluster) (rate(alertsuppression_api_requests_total{status_code="429"}[10m])) > 0
     conditions:
-      - expression: sum by (api, cluster) (rate(alertsuppression_api_requests_total{result="throttled"}[10m])) > 0
+      - expression: sum by (api, cluster) (rate(alertsuppression_api_requests_total{status_code="429"}[10m])) > 0
         path: root
         queries:
-          - expression: sum by (api, cluster) (rate(alertsuppression_api_requests_total{result="throttled"}[10m]))
+          - expression: sum by (api, cluster) (rate(alertsuppression_api_requests_total{status_code="429"}[10m]))
             role: signal
         thresholds:
           - operator: '>'
@@ -7573,26 +7573,6 @@
             role: signal
         thresholds:
           - operator: ==
-            value: 0
-        unsupported: ""
-- source: fleet/alerts/fleet-prometheusRule.yaml
-  group: fleet
-  alert: AlertSuppressionKustoCompensationFailing
-  occurrence: 1
-  input: |
-    sum by (scope, cluster) (
-      increase(alertsuppression_compensation_failures_total[15m])
-    ) > 0
-  plan:
-    expression: sum by (scope, cluster) (increase(alertsuppression_compensation_failures_total[15m])) > 0
-    conditions:
-      - expression: sum by (scope, cluster) (increase(alertsuppression_compensation_failures_total[15m])) > 0
-        path: root
-        queries:
-          - expression: sum by (scope, cluster) (increase(alertsuppression_compensation_failures_total[15m]))
-            role: signal
-        thresholds:
-          - operator: '>'
             value: 0
         unsupported: ""
 - source: fleet/alerts/fleet-prometheusRule.yaml

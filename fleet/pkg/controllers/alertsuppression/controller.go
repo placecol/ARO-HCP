@@ -16,7 +16,6 @@ package alertsuppression
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -36,27 +35,31 @@ import (
 )
 
 const (
-	// AlertSuppressionControllerName is the single source of truth for the
-	// controller's name: the name field, the workqueue name (which surfaces
-	// as a Prometheus label), the controller-name context value, and the
-	// logger's controller_name field.
 	AlertSuppressionControllerName = "AlertSuppressionController"
-
-	// defaultPollInterval reconciles at a cadence that keeps suppression
-	// propagation (operator request to withheld notification) inside the
-	// 5-15 minute target window and removes expired rules within 5 minutes.
-	defaultPollInterval = 2 * time.Minute
-
-	// syncQueueKey is the singleton workqueue key: the controller reconciles
-	// the full regional desired state, so there is one unit of work per poll.
-	syncQueueKey = "default"
+	defaultPollInterval            = 2 * time.Minute
+	defaultCleanupInterval         = time.Hour
 )
 
-// Config carries the alert suppression controller's deployment configuration.
+// Reconcile mode keys. The workqueue deduplicates a key while its
+// reconcile is in flight, so each mode naturally rate-limits itself.
+const (
+	// syncReconcileKey reconciles declared desired state: catalog build
+	// and suppression rendering.
+	syncReconcileKey = "sync"
+	// cleanupReconcileKey reconciles the catalog against upstream reality
+	// and audits actual state.
+	cleanupReconcileKey = "cleanup"
+)
+
 type Config struct {
-	// PollInterval is how often the controller reconciles desired state into
-	// actual state. Defaults to defaultPollInterval when unset.
+	// PollInterval is how often the sync mode reconciles desired state
+	// into actual state. Defaults to defaultPollInterval when unset.
 	PollInterval time.Duration
+
+	// CleanupInterval is how often the cleanup mode reconciles the catalog
+	// against upstream reality (retiring disappeared alert rules) and
+	// audits actual state. Defaults to defaultCleanupInterval when unset.
+	CleanupInterval time.Duration
 
 	// Scopes maps a scope name (e.g. "hcps", "services") to the Azure
 	// Monitor Workspace resource ID whose alerts the scope covers. Alert
@@ -75,24 +78,16 @@ type Config struct {
 	// the controller's write grant (Monitoring Contributor) to the
 	// resources it owns.
 	AprRG string
-
-	// EHNamespace is the Event Hub namespace (name, not FQDN) that
-	// receives alert events for kusto. Together with EHName it enables
-	// the kusto compensation; when either is empty the controller runs
-	// without compensation.
-	EHNamespace string
-
-	// EHName is the Event Hub that receives alert events for kusto.
-	EHName string
 }
 
 // Controller periodically reconciles operator-declared alert suppression
 // desired state into actual state. It is leader-elected (one replica owns
-// the lease) and runs a single worker: every task converges the same
-// regional state, so there is one unit of work per poll.
+// the lease) and runs a single worker, so the two reconcile modes — the
+// frequent sync and the infrequent cleanup — serialize against each other.
 type Controller struct {
-	name         string
-	pollInterval time.Duration
+	name            string
+	pollInterval    time.Duration
+	cleanupInterval time.Duration
 
 	fleetDBClient fleetcosmosstorage.FleetDBClient
 
@@ -103,15 +98,10 @@ type Controller struct {
 	aprRG           string
 	subscription    string
 
-	aprClient   *armAPRClient
-	ruleGroups  ruleGroupLister
-	argQuerier  argQuerier
-	eventHub    eventHubProducer
-	eventHubCfg eventHubConfig
-	azureCred   azcore.TokenCredential
-	azureOpts   *policy.ClientOptions
-
-	dedup forwardedAlerts
+	aprClient      *armAPRClient
+	promRuleGroups promRuleGroupLister
+	azureCred      azcore.TokenCredential
+	azureOpts      *policy.ClientOptions
 
 	clock clock.PassiveClock
 	queue workqueue.TypedRateLimitingInterface[string]
@@ -129,12 +119,6 @@ func (s scopeConfig) amwSubscription() string {
 		return ""
 	}
 	return parsed.SubscriptionID
-}
-
-// eventHubConfig carries the optional kusto compensation Event Hub target.
-type eventHubConfig struct {
-	namespace string
-	hubName   string
 }
 
 // NewController creates the alert suppression controller. When config is
@@ -177,11 +161,7 @@ func NewController(
 	if err != nil {
 		return nil, err
 	}
-	ruleGroups, err := newArmRuleGroupLister(subscription, credential, clientOptions)
-	if err != nil {
-		return nil, err
-	}
-	argQuerier, err := newArmARGQuerier(subscription, credential, clientOptions)
+	ruleGroups, err := newArmPromRuleGroupLister(subscription, credential, clientOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -190,22 +170,24 @@ func NewController(
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval
 	}
+	cleanupInterval := config.CleanupInterval
+	if cleanupInterval <= 0 {
+		cleanupInterval = defaultCleanupInterval
+	}
 
 	return &Controller{
 		name:            AlertSuppressionControllerName,
 		pollInterval:    pollInterval,
+		cleanupInterval: cleanupInterval,
 		fleetDBClient:   fleetDBClient,
 		scopes:          scopes,
 		promRuleGroupRG: config.PromRuleGroupRG,
 		aprRG:           config.AprRG,
 		subscription:    subscription,
 		aprClient:       apr,
-		ruleGroups:      ruleGroups,
-		argQuerier:      argQuerier,
-		eventHubCfg:     eventHubConfig{namespace: config.EHNamespace, hubName: config.EHName},
+		promRuleGroups:  ruleGroups,
 		azureCred:       credential,
 		azureOpts:       clientOptions,
-		dedup:           newForwardedAlerts(),
 		clock:           clock.RealClock{},
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
@@ -268,36 +250,30 @@ func (c *Controller) Run(ctx context.Context) {
 
 	logger.Info("Starting",
 		"pollInterval", c.pollInterval,
+		"cleanupInterval", c.cleanupInterval,
 		"promRuleGroupRG", c.promRuleGroupRG,
 		"aprRG", c.aprRG,
 		"scopes", len(c.scopes),
-		"compensation", c.compensationConfigured(),
 	)
 
 	defer c.queue.ShutDown()
 
 	go wait.UntilWithContext(ctx, c.runWorker, time.Second)
-	go wait.JitterUntilWithContext(ctx, func(ctx context.Context) { c.queue.Add(syncQueueKey) }, c.pollInterval, 0.1, true)
+	// Both timers slide in an immediate first run (true), so a freshly
+	// started controller builds its catalog, renders declared
+	// suppressions, and audits upstream existence once before settling
+	// into the periodic cadence.
+	go wait.JitterUntilWithContext(ctx, func(ctx context.Context) { c.queue.Add(syncReconcileKey) }, c.pollInterval, 0.1, true)
+	go wait.JitterUntilWithContext(ctx, func(ctx context.Context) { c.queue.Add(cleanupReconcileKey) }, c.cleanupInterval, 0.1, true)
 
 	logger.Info("Started workers")
 
 	<-ctx.Done()
 	logger.Info("Shutting down")
-	if c.eventHub != nil {
-		if err := c.eventHub.close(context.Background()); err != nil {
-			logger.Error(err, "Failed to close event hub producer")
-		}
-	}
 }
 
-// enabled reports whether the controller was configured; an unconfigured
-// controller is a run-time no-op so it can stay unconditionally registered.
 func (c *Controller) enabled() bool {
 	return c.queue != nil
-}
-
-func (c *Controller) compensationConfigured() bool {
-	return c.eventHubCfg.namespace != "" && c.eventHubCfg.hubName != ""
 }
 
 func (c *Controller) runWorker(ctx context.Context) {
@@ -313,7 +289,7 @@ func (c *Controller) processNextWorkItem(ctx context.Context) bool {
 	defer c.queue.Done(key)
 
 	fleetcontrollers.ReconcileTotal.WithLabelValues(c.name).Inc()
-	err := c.syncOnce(ctx)
+	err := c.syncOnce(ctx, key)
 	if err == nil {
 		c.queue.Forget(key)
 		return true
@@ -325,58 +301,35 @@ func (c *Controller) processNextWorkItem(ctx context.Context) bool {
 	return true
 }
 
-// syncOnce runs one full reconcile: catalog, cleanup, render, and
-// compensation. Tasks run independently — one failing does not stop the
-// others — and their errors are joined so the workqueue retries with
-// backoff.
-func (c *Controller) syncOnce(ctx context.Context) error {
+// syncOnce runs one reconcile of the mode the queue key selects:
+//
+//   - sync (frequent): converge the declared desired state — build the
+//     catalog from the region's Prometheus rule groups and render every
+//     actionable suppression declaration into actual state,
+//   - cleanup (infrequent): converge the catalog against upstream reality
+//     — retire disappeared alert rules — and audit actual state.
+//
+// Both modes stream: each holds at most one page of documents in memory.
+func (c *Controller) syncOnce(ctx context.Context, key string) error {
 	logger := utils.LoggerFromContext(ctx)
 
-	var errs []error
-
-	// Catalog: discover alert rules from the region's rule groups and create
-	// missing catalog entries.
-	var desired map[string]alertRuleIdentity
-	if err := c.runTask(taskCatalog, func() error {
-		d, err := c.reconcileCatalog(ctx, logger)
-		desired = d
-		return err
-	}); err != nil {
-		errs = append(errs, fmt.Errorf("catalog: %w", err))
-	}
-
-	if desired == nil {
-		// Discovery failed this cycle. Cleanup and render must not act on a
-		// partial view of the region's alert rules: skipping the deletion
-		// paths entirely is the fail-safe direction (a stale entry survives
-		// one more cycle; nothing gets wrongly deleted).
-		errs = append(errs, errors.New("skipping cleanup and render because alert rule discovery failed"))
-	} else {
+	if key == cleanupReconcileKey {
 		if err := c.runTask(taskCleanup, func() error {
-			return c.cleanupDisappeared(ctx, logger, desired)
+			return c.reconcileCleanup(ctx, logger)
 		}); err != nil {
-			errs = append(errs, fmt.Errorf("cleanup: %w", err))
+			return fmt.Errorf("cleanup: %w", err)
 		}
+		return nil
 	}
 
-	if err := c.runTask(taskRender, func() error {
-		return c.reconcileSuppressions(ctx, logger)
+	if err := c.runTask(taskSync, func() error {
+		return c.reconcileSync(ctx, logger)
 	}); err != nil {
-		errs = append(errs, fmt.Errorf("render: %w", err))
+		return fmt.Errorf("sync: %w", err)
 	}
-
-	if err := c.runTask(taskCompensation, func() error {
-		return c.compensate(ctx, logger)
-	}); err != nil {
-		errs = append(errs, fmt.Errorf("compensation: %w", err))
-	}
-
-	return errors.Join(errs...)
+	return nil
 }
 
-// runTask runs one reconcile task, recording its outcome, latency, and on
-// failure the error class (see errorClass) so dashboards and alerts can
-// distinguish failure modes without reading logs.
 func (c *Controller) runTask(task string, fn func() error) error {
 	start := c.clock.Now()
 	err := fn()

@@ -14,30 +14,32 @@
 
 // Package alertsuppression implements the alert suppression controller: a
 // leader-elected controller in the fleet controller-manager that renders
-// operator-declared alert suppression desired state (AlertSuppressionRule
-// documents in the regional CosmosDB, written by the Admin API) into actual
-// state — Azure alert processing rules that remove action groups for
-// matching alerts, so ICM notifications are withheld while the underlying
-// alerts keep firing and stay visible in Azure Monitor.
+// operator-declared alert suppression desired state (the Suppression member
+// of AlertRuleCatalogEntry documents in the regional CosmosDB, written by
+// the Admin API) into actual state — Azure alert processing rules that
+// remove action groups for matching alerts, so ICM notifications are
+// withheld while the underlying alerts keep firing and stay visible in
+// Azure Monitor.
 //
-// The controller has four responsibilities:
+// The controller runs two reconcile modes, each a separate workqueue key
+// with its own timer, serialized on a single worker:
 //
-//   - Catalog: poll the Prometheus rule groups deployed to the region's
-//     Azure Monitor Workspaces and maintain the alert rule catalog in
-//     CosmosDB. The catalog is the source of truth the Admin API validates
-//     suppressions against.
-//   - Render: reconcile each AlertSuppressionRule into alert processing
-//     rules in the dedicated APR resource group. Rules exist only while a
-//     suppression is in-window; Azure enforces the window through the rule's
-//     own schedule.
-//   - Cleanup: when an alert rule disappears upstream, delete the rendered
-//     actual state, then the desired state that references it, then the
-//     catalog entry — desired state is never removed before the actual state
-//     it owns, so no orphaned suppression rule is left behind.
-//   - Compensate: removing all action groups also removes the Event Hub
-//     action group that feeds kusto, so fired alerts that fall under an
-//     active suppression are read from Azure Resource Graph and pushed to
-//     the Event Hub, keeping the downstream kusto record intact.
+//   - sync (frequent): converge the declared desired state. It pages the
+//     region's Prometheus rule groups, creating the catalog entries of
+//     newly discovered alert rules, then pages the actionable catalog
+//     entries — those whose declaration (Generation) the controller has
+//     not acted on (Status.ObservedGeneration), plus in-window
+//     suppressions — and renders each into actual state, recording the
+//     rendered rule inventory on the entry.
+//   - cleanup (infrequent): converge the catalog against upstream reality.
+//     It pages every catalog entry, retiring those whose alert rule
+//     disappeared upstream (deleting the rendered actual state first,
+//     then the entry with the suppression declared on it), converging the
+//     rest — which removes the rendered rules of elapsed windows and
+//     audits in-window rules for drift — and finishes with an orphan scan
+//     of the rendered rules.
+//
+// Both modes stream: each holds at most one page of documents in memory.
 package alertsuppression
 
 import (
@@ -90,15 +92,12 @@ const (
 // resource group (drift correction and cleanup only ever touch tagged rules).
 const (
 	// purposeTagKey/purposeTagValue mark rules rendered by this controller.
-	// The value deliberately differs from the legacy
-	// "alert-processing-rule" value used by the direct-ARM Admin API route,
-	// so this controller never adopts or deletes those resources.
 	purposeTagKey   = "aroHCPPurpose"
-	purposeTagValue = "alert-suppression-controller"
+	purposeTagValue = "fleet-alertsuppression-controller"
 
-	scopeTagKey     = "scope"
-	alertRuleTagKey = "alertRuleName"
-	jiraTagKey      = "jira"
+	scopeTagKey     = "fleet-alertsuppression-scope"
+	alertRuleTagKey = "fleet-alertsuppression-alertRuleName"
+	jiraTagKey      = "fleet-alertsuppression-jira"
 )
 
 // IsInWindow reports whether now falls within the half-open suppression
@@ -165,15 +164,15 @@ func FormatScheduleTime(t time.Time) string {
 // or a single rule without an AlertContext condition when the suppression has
 // no filters (whole-alert suppression). The returned map is keyed by rule
 // name.
-func DesiredAPRRules(suppression *fleetapi.AlertSuppressionRule, amwResourceID string) map[string]armalertprocessingrules.AlertProcessingRule {
-	shards := ShardFilters(suppression.Spec.Filters, MaxFilterValuesPerCondition)
+func DesiredAPRRules(scope, alertRuleName string, spec *fleetapi.AlertSuppressionSpec, amwResourceID string) map[string]armalertprocessingrules.AlertProcessingRule {
+	shards := ShardFilters(spec.Filters, MaxFilterValuesPerCondition)
 	if len(shards) == 0 {
 		shards = [][]string{nil}
 	}
 
 	rules := make(map[string]armalertprocessingrules.AlertProcessingRule, len(shards))
 	for i, shardFilters := range shards {
-		rule := RenderAlertProcessingRule(suppression, amwResourceID, shardFilters, i)
+		rule := RenderAlertProcessingRule(scope, alertRuleName, spec, amwResourceID, shardFilters, i)
 		rules[*rule.Name] = rule
 	}
 	return rules
@@ -183,14 +182,12 @@ func DesiredAPRRules(suppression *fleetapi.AlertSuppressionRule, amwResourceID s
 // processing rule that removes all action groups for matching alerts. The
 // suppression window is carried as the rule's own schedule, so Azure enforces
 // expiry independently of the controller.
-func RenderAlertProcessingRule(suppression *fleetapi.AlertSuppressionRule, amwResourceID string, shardFilters []string, shard int) armalertprocessingrules.AlertProcessingRule {
-	spec := suppression.Spec
-
+func RenderAlertProcessingRule(scope, alertRuleName string, spec *fleetapi.AlertSuppressionSpec, amwResourceID string, shardFilters []string, shard int) armalertprocessingrules.AlertProcessingRule {
 	conditions := []*armalertprocessingrules.Condition{
 		{
 			Field:    to.Ptr(armalertprocessingrules.FieldAlertRuleName),
 			Operator: to.Ptr(armalertprocessingrules.OperatorEquals),
-			Values:   []*string{to.Ptr(spec.AlertRuleName)},
+			Values:   []*string{to.Ptr(alertRuleName)},
 		},
 		{
 			Field:    to.Ptr(armalertprocessingrules.FieldMonitorCondition),
@@ -207,12 +204,12 @@ func RenderAlertProcessingRule(suppression *fleetapi.AlertSuppressionRule, amwRe
 	}
 
 	rule := armalertprocessingrules.AlertProcessingRule{
-		Name:     to.Ptr(APRResourceName(spec.Scope, spec.AlertRuleName, shard)),
+		Name:     to.Ptr(APRResourceName(scope, alertRuleName, shard)),
 		Location: to.Ptr(alertProcessingRuleLocation),
 		Tags: map[string]*string{
 			purposeTagKey:   to.Ptr(purposeTagValue),
-			scopeTagKey:     to.Ptr(spec.Scope),
-			alertRuleTagKey: to.Ptr(spec.AlertRuleName),
+			scopeTagKey:     to.Ptr(scope),
+			alertRuleTagKey: to.Ptr(alertRuleName),
 			jiraTagKey:      to.Ptr(spec.Jira),
 		},
 		Properties: &armalertprocessingrules.AlertProcessingRuleProperties{

@@ -136,27 +136,26 @@ func TestFormatScheduleTime(t *testing.T) {
 	require.Equal(t, "2026-12-01T07:04:05", FormatScheduleTime(in), "times are rendered UTC without a timezone suffix")
 }
 
-func testSuppression() *fleetapi.AlertSuppressionRule {
-	return &fleetapi.AlertSuppressionRule{
-		Spec: fleetapi.AlertSuppressionRuleSpec{
-			Scope:         "hcps",
-			AlertRuleName: "kubernetes-apps/KubePodNotReady",
-			Filters:       []string{"cluster-one", "cluster-two"},
-			Jira:          "ARO-1234",
-			Reason:        "Noisy customer during known-issue investigation",
-			Start:         metav1.Time{Time: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)},
-			End:           metav1.Time{Time: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
-		},
+const (
+	testScopeName     = "hcps"
+	testAlertRuleName = "kubernetes-apps/KubePodNotReady"
+)
+
+func testSuppression() *fleetapi.AlertSuppressionSpec {
+	return &fleetapi.AlertSuppressionSpec{
+		Filters: []string{"cluster-one", "cluster-two"},
+		Jira:    "ARO-1234",
+		Reason:  "Noisy customer during known-issue investigation",
+		Start:   metav1.Time{Time: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)},
+		End:     metav1.Time{Time: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
 	}
 }
-
-const testAMWResourceID = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test-rg/providers/Microsoft.Monitor/accounts/hcps-test"
 
 func TestRenderAlertProcessingRule(t *testing.T) {
 	t.Parallel()
 
 	suppression := testSuppression()
-	rule := RenderAlertProcessingRule(suppression, testAMWResourceID, suppression.Spec.Filters, 0)
+	rule := RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID, suppression.Filters, 0)
 
 	require.Equal(t, "Global", *rule.Location)
 	require.Equal(t, purposeTagValue, *rule.Tags[purposeTagKey])
@@ -182,8 +181,7 @@ func TestRenderAlertProcessingRule(t *testing.T) {
 	require.Equal(t, "2026-11-30T00:00:00", *rule.Properties.Schedule.EffectiveFrom)
 	require.Equal(t, "2026-12-01T00:00:00", *rule.Properties.Schedule.EffectiveUntil)
 
-	// The action removes all action groups, which withholds the ICM page
-	// (and the Event Hub flow the controller compensates).
+	// The action removes all action groups, which withholds the ICM page.
 	require.Len(t, rule.Properties.Actions, 1)
 	require.IsType(t, &armalertprocessingrules.RemoveAllActionGroups{}, rule.Properties.Actions[0])
 }
@@ -192,9 +190,9 @@ func TestRenderAlertProcessingRuleWholeAlert(t *testing.T) {
 	t.Parallel()
 
 	suppression := testSuppression()
-	suppression.Spec.Filters = nil
+	suppression.Filters = nil
 
-	rule := RenderAlertProcessingRule(suppression, testAMWResourceID, nil, 0)
+	rule := RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID, nil, 0)
 
 	// Whole-alert suppression has no AlertContext condition.
 	require.Len(t, rule.Properties.Conditions, 2)
@@ -209,18 +207,18 @@ func TestDesiredAPRRules(t *testing.T) {
 	t.Run("whole alert renders a single rule", func(t *testing.T) {
 		t.Parallel()
 		suppression := testSuppression()
-		suppression.Spec.Filters = nil
+		suppression.Filters = nil
 
-		rules := DesiredAPRRules(suppression, testAMWResourceID)
+		rules := DesiredAPRRules(testScopeName, testAlertRuleName, suppression, testAMWResourceID)
 		require.Len(t, rules, 1)
 	})
 
 	t.Run("six filters render two sharded rules", func(t *testing.T) {
 		t.Parallel()
 		suppression := testSuppression()
-		suppression.Spec.Filters = []string{"c1", "c2", "c3", "c4", "c5", "c6"}
+		suppression.Filters = []string{"c1", "c2", "c3", "c4", "c5", "c6"}
 
-		rules := DesiredAPRRules(suppression, testAMWResourceID)
+		rules := DesiredAPRRules(testScopeName, testAlertRuleName, suppression, testAMWResourceID)
 		require.Len(t, rules, 2, "the 5-value APR condition limit shards six filters across two rules")
 
 		shard0 := rules[APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0)]
@@ -238,7 +236,7 @@ func TestAPRMatchesDesired(t *testing.T) {
 
 	suppression := testSuppression()
 	render := func() armalertprocessingrules.AlertProcessingRule {
-		return RenderAlertProcessingRule(suppression, testAMWResourceID, suppression.Spec.Filters, 0)
+		return RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID, suppression.Filters, 0)
 	}
 	desired := render()
 
@@ -292,7 +290,7 @@ func TestIsOwnedAPR(t *testing.T) {
 	t.Parallel()
 
 	suppression := testSuppression()
-	owned := RenderAlertProcessingRule(suppression, testAMWResourceID, nil, 0)
+	owned := RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID, nil, 0)
 	require.True(t, IsOwnedAPR(owned))
 
 	legacy := armalertprocessingrules.AlertProcessingRule{
