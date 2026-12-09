@@ -50,10 +50,6 @@ type FleetDBClient interface {
 	// the scope's partition; use GlobalListers().AlertRuleCatalogEntries() to
 	// list entries across scopes.
 	AlertRuleCatalogEntries(scope string) cosmosstorageutils.ResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry]
-	// AlertDocumentsInScope returns a lister that retrieves the alert rule
-	// catalog entries of the given alert scope's partition (each carrying
-	// its optional suppression) one CosmosDB results page at a time.
-	AlertDocumentsInScope(scope string) AlertPartitionLister
 	GlobalListers() FleetGlobalListers
 }
 
@@ -157,13 +153,6 @@ func (c *cosmosFleetDBClient) AlertRuleCatalogEntries(scope string) cosmosstorag
 	return cosmosstorageutils.NewCosmosResourceCRUDWithStrategies[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry, cosmosstorageutils.GenericDocument[fleetapi.AlertRuleCatalogEntry]](
 		c.container, scopeResourceID, fleetapi.AlertRuleCatalogEntryResourceType,
 		cosmosstorageutils.FleetPartitionKeyDeriver{}, cosmosstorageutils.FleetResourceIDBuilder{})
-}
-
-func (c *cosmosFleetDBClient) AlertDocumentsInScope(scope string) AlertPartitionLister {
-	return &alertPartitionLister{
-		container:    c.container,
-		partitionKey: alertPartitionKeyFromScope(scope),
-	}
 }
 
 func (c *cosmosFleetDBClient) GlobalListers() FleetGlobalListers {

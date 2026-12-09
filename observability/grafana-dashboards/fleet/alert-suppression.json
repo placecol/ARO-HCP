@@ -190,7 +190,7 @@
       "id": 3,
       "type": "table",
       "title": "Active Suppressions",
-      "description": "One row per cataloged alert rule: 1 while its suppression is in-window, 0 otherwise. The gauge is republished during cleanup passes (hourly by default), so each row shows the last value recorded within a 2h lookback.",
+      "description": "One row per declared suppression whose window has not ended. Status is Active once the window has opened and Scheduled before then; a scheduled suppression's days since start is negative (the days until it starts). Values derive from the published window bounds at query time, so they are exact regardless of when the controller last published; rows disappear as soon as the window ends.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -207,16 +207,38 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "last_over_time(alertsuppression_active{cluster=\"$cluster\"}[2h])",
-          "legendFormat": "{{scope}}/{{alert_rule}}",
+          "expr": "((max by (scope, alert_rule) (alertsuppression_window_start_timestamp_seconds{cluster=\"$cluster\"}) <= bool time()) and on (scope, alert_rule) (max by (scope, alert_rule) (alertsuppression_window_end_timestamp_seconds{cluster=\"$cluster\"}) > time())) * on (scope, alert_rule) group_left (jira) topk by (scope, alert_rule) (1, max by (scope, alert_rule, jira) (alertsuppression_info{cluster=\"$cluster\"}))",
+          "format": "table",
           "instant": true,
           "range": false,
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(((time() - max by (scope, alert_rule) (alertsuppression_window_start_timestamp_seconds{cluster=\"$cluster\"})) / 86400) and on (scope, alert_rule) (max by (scope, alert_rule) (alertsuppression_window_end_timestamp_seconds{cluster=\"$cluster\"}) > time())) * on (scope, alert_rule) group_left (jira) topk by (scope, alert_rule) (1, max by (scope, alert_rule, jira) (alertsuppression_info{cluster=\"$cluster\"}))",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(((max by (scope, alert_rule) (alertsuppression_window_end_timestamp_seconds{cluster=\"$cluster\"}) - time()) / 86400) > 0) * on (scope, alert_rule) group_left (jira) topk by (scope, alert_rule) (1, max by (scope, alert_rule, jira) (alertsuppression_info{cluster=\"$cluster\"}))",
+          "format": "table",
+          "instant": true,
+          "range": false,
+          "refId": "D"
         }
       ],
       "transformations": [
         {
-          "id": "seriesToRows",
+          "id": "merge",
           "options": {}
         },
         {
@@ -226,12 +248,20 @@
               "Time": true
             },
             "indexByName": {
-              "Series": 0,
-              "Value": 1
+              "scope": 0,
+              "alert_rule": 1,
+              "jira": 2,
+              "Value #A": 3,
+              "Value #C": 4,
+              "Value #D": 5
             },
             "renameByName": {
-              "Series": "scope/alertRuleName",
-              "Value": "Active"
+              "scope": "Scope",
+              "alert_rule": "Alert Rule",
+              "jira": "Jira",
+              "Value #A": "Status",
+              "Value #C": "Days Since Start",
+              "Value #D": "Days to Expiration"
             }
           }
         }
@@ -239,16 +269,56 @@
       "fieldConfig": {
         "defaults": {
           "mappings": [],
-          "unit": "short"
+          "unit": "none",
+          "decimals": 1
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Status"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "Scheduled",
+                        "color": "blue",
+                        "index": 0
+                      },
+                      "1": {
+                        "text": "Active",
+                        "color": "orange",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "showHeader": true,
         "cellHeight": "sm",
         "sortBy": [
           {
-            "displayName": "scope/alertRuleName",
+            "displayName": "Days to Expiration",
             "desc": false
           }
         ]

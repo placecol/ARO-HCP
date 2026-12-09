@@ -73,7 +73,7 @@ type RawControllerOptions struct {
 	AMWScalingPollInterval  time.Duration
 
 	AlertSupPollInterval    time.Duration
-	AlertSupCleanupInterval time.Duration
+	AlertSupRetireAfter     time.Duration
 	AlertSupScopeAMWs       []string
 	AlertSupPromRuleGroupRG string
 	AlertSupAprRG           string
@@ -85,12 +85,12 @@ type RawControllerOptions struct {
 
 func DefaultControllerOptions() *RawControllerOptions {
 	return &RawControllerOptions{
-		HealthzListenAddress:    defaultHealthzListenAddress,
-		MetricsListenAddress:    defaultMetricsListenAddress,
-		LeaderElectionID:        defaultLeaderElectionID,
-		AMWScalingPollInterval:  30 * time.Minute,
-		AlertSupPollInterval:    2 * time.Minute,
-		AlertSupCleanupInterval: time.Hour,
+		HealthzListenAddress:   defaultHealthzListenAddress,
+		MetricsListenAddress:   defaultMetricsListenAddress,
+		LeaderElectionID:       defaultLeaderElectionID,
+		AMWScalingPollInterval: 30 * time.Minute,
+		AlertSupPollInterval:   30 * time.Second,
+		AlertSupRetireAfter:    2 * time.Hour,
 	}
 }
 
@@ -108,7 +108,7 @@ func BindControllerOptions(opts *RawControllerOptions, cmd *cobra.Command) error
 	cmd.Flags().StringArrayVar(&opts.AMWWorkspaceResourceIDs, "amw-workspace-resource-id", opts.AMWWorkspaceResourceIDs, "Azure Monitor Workspace resource ID to manage ingestion limits for. Can be specified multiple times.")
 	cmd.Flags().DurationVar(&opts.AMWScalingPollInterval, "amw-scaling-poll-interval", opts.AMWScalingPollInterval, "Interval at which the AMW ingestion limits scaling controller checks utilization and scales limits.")
 	cmd.Flags().DurationVar(&opts.AlertSupPollInterval, "alert-suppression-poll-interval", opts.AlertSupPollInterval, "Interval at which the alert suppression controller reconciles desired state into alert suppression rules.")
-	cmd.Flags().DurationVar(&opts.AlertSupCleanupInterval, "alert-suppression-cleanup-interval", opts.AlertSupCleanupInterval, "Interval at which the alert suppression controller retires catalog entries of alert rules that disappeared upstream and audits rendered rules.")
+	cmd.Flags().DurationVar(&opts.AlertSupRetireAfter, "alert-suppression-retire-after", opts.AlertSupRetireAfter, "How long an alert rule must be missing upstream before the alert suppression controller retires its catalog entry and the suppression declared on it.")
 	cmd.Flags().StringArrayVar(&opts.AlertSupScopeAMWs, "alert-suppression-scope", opts.AlertSupScopeAMWs, "Alert suppression scope mapping '<scope>=<azure monitor workspace resource ID>' (e.g. hcps=/subscriptions/.../microsoft.monitor/accounts/hcps-eastus). Can be specified multiple times; at least one is required to enable the controller.")
 	cmd.Flags().StringVar(&opts.AlertSupPromRuleGroupRG, "alert-suppression-rule-groups-resource-group", opts.AlertSupPromRuleGroupRG, "Regional resource group hosting the Prometheus rule groups (the alert rule catalog source); the controller only reads from it.")
 	cmd.Flags().StringVar(&opts.AlertSupAprRG, "alert-suppression-apr-resource-group", opts.AlertSupAprRG, "Dedicated resource group where the controller renders alert processing rules (suppression actual state).")
@@ -189,8 +189,8 @@ func (o *RawControllerOptions) Validate(ctx context.Context) (*ValidatedControll
 		if o.AlertSupPollInterval <= 0 {
 			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-poll-interval must be positive when alert suppression scopes are configured"))
 		}
-		if o.AlertSupCleanupInterval <= 0 {
-			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-cleanup-interval must be positive when alert suppression scopes are configured"))
+		if o.AlertSupRetireAfter <= 0 {
+			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-retire-after must be positive when alert suppression scopes are configured"))
 		}
 	}
 
@@ -254,7 +254,7 @@ type controllerOptions struct {
 	nodePoolProfile         *compute.Profile
 	nodePoolZones           []string
 	alertSupPollInterval    time.Duration
-	alertSupCleanupInterval time.Duration
+	alertSupRetireAfter     time.Duration
 	alertSupScopes          map[string]string
 	alertSupPromRuleGroupRG string
 	alertSupAprRG           string
@@ -327,7 +327,7 @@ func (o *ValidatedControllerOptions) Complete(ctx context.Context) (*ControllerO
 			nodePoolProfile:         o.nodePoolProfile,
 			nodePoolZones:           o.nodePoolZones,
 			alertSupPollInterval:    o.AlertSupPollInterval,
-			alertSupCleanupInterval: o.AlertSupCleanupInterval,
+			alertSupRetireAfter:     o.AlertSupRetireAfter,
 			alertSupScopes:          o.alertSupScopes,
 			alertSupPromRuleGroupRG: o.AlertSupPromRuleGroupRG,
 			alertSupAprRG:           o.AlertSupAprRG,
@@ -367,7 +367,7 @@ func (o *ControllerOptions) Run(ctx context.Context) error {
 		NodePoolProfile:         o.nodePoolProfile,
 		NodePoolZones:           o.nodePoolZones,
 		AlertSupPollInterval:    o.alertSupPollInterval,
-		AlertSupCleanupInterval: o.alertSupCleanupInterval,
+		AlertSupRetireAfter:     o.alertSupRetireAfter,
 		AlertSupScopes:          o.alertSupScopes,
 		AlertSupPromRuleGroupRG: o.alertSupPromRuleGroupRG,
 		AlertSupAprRG:           o.alertSupAprRG,

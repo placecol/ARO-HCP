@@ -1716,16 +1716,16 @@
           "properties": {
             "pollInterval": {
               "type": "string",
-              "description": "Interval at which the alert suppression controller reconciles declared desired state (alert rule catalog build and suppression rendering). Go duration format (e.g. 2m, 30s)."
+              "description": "Interval at which the alert suppression controller runs its reconcile pass (catalog build, suppression rendering, drift correction, retirement, orphan deletion). Go duration format (e.g. 30s, 2m)."
             },
-            "cleanupInterval": {
+            "retireAfter": {
               "type": "string",
-              "description": "Interval at which the alert suppression controller retires catalog entries of alert rules that disappeared upstream and audits rendered alert processing rules. Go duration format (e.g. 1h, 2m)."
+              "description": "How long an alert rule must be missing upstream before the alert suppression controller retires its catalog entry and the suppression declared on it. Go duration format (e.g. 2h, 2m)."
             }
           },
           "required": [
             "pollInterval",
-            "cleanupInterval"
+            "retireAfter"
           ]
         }
       },

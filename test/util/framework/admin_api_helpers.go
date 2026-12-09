@@ -802,6 +802,9 @@ type AlertRule struct {
 	Scope         string                `json:"scope"`
 	AlertRuleName string                `json:"alertRuleName"`
 	Suppression   *AlertRuleSuppression `json:"suppression"`
+	// RenderedAPRs names the alert processing rules the fleet controller
+	// has rendered for the suppression (one per filter shard).
+	RenderedAPRs []string `json:"renderedAPRs,omitempty"`
 	// Conditions tracks the fleet controller's reconciliation of the
 	// suppression into alert processing rules (the "Rendered" condition).
 	Conditions []metav1.Condition `json:"conditions,omitempty"`

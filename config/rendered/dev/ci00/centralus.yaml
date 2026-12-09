@@ -302,8 +302,8 @@ firstPartyAppCertificate:
 firstPartyAppClientId: b3cb2fab-15cb-4583-ad06-f91da9bfe2d1
 fleet:
   alertSuppression:
-    cleanupInterval: 2m
-    pollInterval: 2m
+    pollInterval: 30s
+    retireAfter: 2m
   image:
     digest: ""
     registry: arohcpsvcdev.azurecr.io

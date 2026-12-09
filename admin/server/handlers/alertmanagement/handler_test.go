@@ -421,6 +421,38 @@ func TestAlertRuleGetHandler(t *testing.T) {
 		require.Equal(t, "ARO-0000", rule.Suppression.Jira)
 	})
 
+	t.Run("rendered suppression exposes its alert processing rules", func(t *testing.T) {
+		t.Parallel()
+		mockDB := newTestDB(t, true)
+		handler := NewAlertRuleGetHandler(mockDB)
+		existing := seedSuppression(t, mockDB)
+
+		// Simulate the controller having rendered the suppression.
+		rendered := existing.DeepCopy()
+		rendered.Status.RenderedAPRs = []string{"kubepodnotready-ba5dca5f-hcps-0", "kubepodnotready-ba5dca5f-hcps-1"}
+		rendered.Status.Conditions = []metav1.Condition{{
+			Type:   fleetapi.ConditionTypeAlertSuppressionRendered,
+			Status: metav1.ConditionTrue,
+			Reason: "Rendered",
+		}}
+		_, err := mockDB.AlertRuleCatalogEntries(testScope).Replace(utils.ContextWithLogger(t.Context(), testr.New(t)), rendered, nil)
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodGet, "/admin/v1/alertrules/"+testScope+"/"+testAlertRule, nil)
+		req.SetPathValue("scope", testScope)
+		req.SetPathValue("alertRuleName", testAlertRule)
+		req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
+		recorder := httptest.NewRecorder()
+
+		require.NoError(t, handler.ServeHTTP(recorder, req))
+		require.Equal(t, http.StatusOK, recorder.Code)
+
+		var rule AlertRule
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &rule))
+		require.Equal(t, rendered.Status.RenderedAPRs, rule.RenderedAPRs, "the response carries the rendered alert processing rule names")
+		require.Len(t, rule.Conditions, 1, "the response carries the render condition")
+	})
+
 	t.Run("mixed case alert rule names resolve case-insensitively", func(t *testing.T) {
 		t.Parallel()
 		mockDB := newTestDB(t, true)
@@ -539,6 +571,14 @@ func TestValidatePutRequestTimeBoundaries(t *testing.T) {
 	require.NoError(t, validatePutRequest(*body.Suppression, now))
 	body.Suppression.End = body.Suppression.Start.Add(maxSuppressionWindow + time.Second)
 	require.ErrorContains(t, validatePutRequest(*body.Suppression, now), "at most")
+
+	// The maximum lead time is accepted; one second more is rejected.
+	body.Suppression.Start = now.Add(maxSuppressionLeadTime)
+	body.Suppression.End = body.Suppression.Start.Add(time.Hour)
+	require.NoError(t, validatePutRequest(*body.Suppression, now))
+	body.Suppression.Start = now.Add(maxSuppressionLeadTime + time.Second)
+	body.Suppression.End = body.Suppression.Start.Add(time.Hour)
+	require.ErrorContains(t, validatePutRequest(*body.Suppression, now), "\"start\" must be at most")
 }
 
 func ptrOf[T any](v T) *T {

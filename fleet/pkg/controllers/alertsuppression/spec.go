@@ -21,25 +21,22 @@
 // withheld while the underlying alerts keep firing and stay visible in
 // Azure Monitor.
 //
-// The controller runs two reconcile modes, each a separate workqueue key
-// with its own timer, serialized on a single worker:
+// Every poll interval the controller runs one reconcile pass on a single
+// worker. The pass lists three things — the region's Prometheus rule
+// groups, each scope's alert rule catalog, and the rendered alert
+// processing rules — and converges by comparing them in memory, writing
+// only what changed: it catalogs newly listed alert rules, retires the
+// entries of rules missing upstream for longer than the retirement grace
+// period (deleting the rendered actual state first, then the entry with
+// the suppression declared on it), renders every entry's declared
+// suppression (re-rendering drifted rules, deleting those of cleared or
+// ended suppressions), and deletes orphaned rendered rules. A steady-state
+// pass therefore costs three listings and no per-item reads.
 //
-//   - sync (frequent): converge the declared desired state. It pages the
-//     region's Prometheus rule groups, creating the catalog entries of
-//     newly discovered alert rules, then pages the actionable catalog
-//     entries — those whose declaration (Generation) the controller has
-//     not acted on (Status.ObservedGeneration), plus in-window
-//     suppressions — and renders each into actual state, recording the
-//     rendered rule inventory on the entry.
-//   - cleanup (infrequent): converge the catalog against upstream reality.
-//     It pages every catalog entry, retiring those whose alert rule
-//     disappeared upstream (deleting the rendered actual state first,
-//     then the entry with the suppression declared on it), converging the
-//     rest — which removes the rendered rules of elapsed windows and
-//     audits in-window rules for drift — and finishes with an orphan scan
-//     of the rendered rules.
-//
-// Both modes stream: each holds at most one page of documents in memory.
+// A suppression is rendered as soon as it is declared, whether or not its
+// window has opened: the rendered rules carry the window as their own
+// schedule, so Azure enforces both bounds and window transitions need no
+// reconcile.
 package alertsuppression
 
 import (
@@ -89,7 +86,7 @@ const (
 // Tags carried by every alert processing rule the controller renders. They
 // both identify the rule for operators in the Azure portal and let the
 // controller find its own rules among everything else in the regional
-// resource group (drift correction and cleanup only ever touch tagged rules).
+// resource group (drift correction and orphan deletion only ever touch tagged rules).
 const (
 	// purposeTagKey/purposeTagValue mark rules rendered by this controller.
 	purposeTagKey   = "aroHCPPurpose"
@@ -100,10 +97,10 @@ const (
 	jiraTagKey      = "fleet-alertsuppression-jira"
 )
 
-// IsInWindow reports whether now falls within the half-open suppression
-// window [start, end).
-func IsInWindow(now, start, end time.Time) bool {
-	return !now.Before(start) && now.Before(end)
+// WindowEnded reports whether the half-open suppression window [start,
+// end) has ended at now. A window that has not opened yet has not ended.
+func WindowEnded(now, end time.Time) bool {
+	return !now.Before(end)
 }
 
 // ShardFilters shards values into groups of at most size elements. A nil or
@@ -160,7 +157,7 @@ func FormatScheduleTime(t time.Time) string {
 }
 
 // DesiredAPRRules computes the complete set of alert processing rules the
-// controller renders for an in-window suppression: one rule per filter shard,
+// controller renders for an unended suppression: one rule per filter shard,
 // or a single rule without an AlertContext condition when the suppression has
 // no filters (whole-alert suppression). The returned map is keyed by rule
 // name.

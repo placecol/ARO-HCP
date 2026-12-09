@@ -30,7 +30,7 @@ func Register(registry map[string]controllerconfig.ControllerRegistration) {
 		Instantiate: func(ctx controllerconfig.ControllerContext) (controllerconfig.Runnable, error) {
 			config := Config{
 				PollInterval:    ctx.AlertSupPollInterval,
-				CleanupInterval: ctx.AlertSupCleanupInterval,
+				RetireAfter:     ctx.AlertSupRetireAfter,
 				Scopes:          ctx.AlertSupScopes,
 				PromRuleGroupRG: ctx.AlertSupPromRuleGroupRG,
 				AprRG:           ctx.AlertSupAprRG,

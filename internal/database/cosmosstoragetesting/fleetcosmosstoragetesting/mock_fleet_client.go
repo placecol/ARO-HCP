@@ -19,11 +19,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	azcorearm "github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
@@ -320,92 +317,6 @@ func (m *MockFleetDBClient) AlertRuleCatalogEntries(scope string) cosmosstorageu
 	return newMockFleetResourceCRUD[fleetapi.AlertRuleCatalogEntry, *fleetapi.AlertRuleCatalogEntry, cosmosstorageutils.GenericDocument[fleetapi.AlertRuleCatalogEntry]](
 		m, parentResourceID, fleetapi.AlertRuleCatalogEntryResourceType,
 	)
-}
-
-func (m *MockFleetDBClient) AlertDocumentsInScope(scope string) fleetcosmosstorage.AlertPartitionLister {
-	if _, err := fleetapihelpers.ToAlertScopeResourceID(scope); err != nil {
-		panic(fmt.Sprintf("invalid alert scope %q: %v", scope, err))
-	}
-	return &mockAlertPartitionLister{
-		client:       m,
-		partitionKey: strings.ToLower(scope),
-	}
-}
-
-// mockAlertPartitionPageSize is intentionally small so tests exercise the
-// multi-batch paging loop with a handful of documents.
-const mockAlertPartitionPageSize = 2
-
-// mockAlertPartitionLister mirrors the production single-partition paged
-// query: it filters the in-memory store to the scope's catalog entries and
-// serves them in fixed-size pages, encoding the offset in the continuation
-// token.
-type mockAlertPartitionLister struct {
-	client       *MockFleetDBClient
-	partitionKey string
-}
-
-func (l *mockAlertPartitionLister) Page(ctx context.Context, continuationToken string, filter fleetcosmosstorage.AlertEntryFilter, now time.Time) (fleetcosmosstorage.AlertPartitionPage, error) {
-	offset := 0
-	if continuationToken != "" {
-		var err error
-		if offset, err = strconv.Atoi(continuationToken); err != nil {
-			return fleetcosmosstorage.AlertPartitionPage{}, fmt.Errorf("invalid continuation token %q: %w", continuationToken, err)
-		}
-	}
-
-	var matched []*fleetapi.AlertRuleCatalogEntry
-	for _, data := range l.client.ListDocuments(nil, "") {
-		var td cosmosstorageutils.TypedDocument
-		if err := json.Unmarshal(data, &td); err != nil {
-			continue
-		}
-		if td.ResourceID == nil || td.DeletionTimestamp != nil {
-			continue
-		}
-		if !strings.EqualFold(td.PartitionKey, l.partitionKey) {
-			continue
-		}
-		if !strings.EqualFold(td.ResourceType, fleetapi.AlertRuleCatalogEntryResourceType.String()) {
-			continue
-		}
-		entry, err := fleetcosmosstorage.AlertDocumentFromTyped[fleetapi.AlertRuleCatalogEntry](&td)
-		if err != nil {
-			return fleetcosmosstorage.AlertPartitionPage{}, err
-		}
-		if entry == nil {
-			continue
-		}
-		if filter == fleetcosmosstorage.AlertEntriesActionable && !mockActionable(entry, now) {
-			continue
-		}
-		matched = append(matched, entry)
-	}
-	// The in-memory store iterates in random map order; sort so the
-	// offset-encoded continuation token addresses a stable sequence.
-	slices.SortFunc(matched, func(a, b *fleetapi.AlertRuleCatalogEntry) int {
-		return strings.Compare(a.ResourceID.String(), b.ResourceID.String())
-	})
-
-	if offset >= len(matched) {
-		return fleetcosmosstorage.AlertPartitionPage{}, nil
-	}
-	end := min(offset+mockAlertPartitionPageSize, len(matched))
-	page := fleetcosmosstorage.AlertPartitionPage{Entries: matched[offset:end]}
-	if end < len(matched) {
-		page.NextContinuationToken = strconv.Itoa(end)
-	}
-	return page, nil
-}
-
-// mockActionable mirrors the production actionable filter: entries whose
-// suppression declaration has not been acted on, plus in-window
-// suppressions.
-func mockActionable(entry *fleetapi.AlertRuleCatalogEntry, now time.Time) bool {
-	if entry.Generation != entry.Status.ObservedGeneration {
-		return true
-	}
-	return entry.Suppression != nil && entry.Suppression.End.After(now)
 }
 
 func (m *MockFleetDBClient) GlobalListers() fleetcosmosstorage.FleetGlobalListers {

@@ -26,7 +26,7 @@ Components:
 |---|---|
 | Admin API routes (`/admin/v1/alertrules`) | read the alert rule catalog, write the suppression member of the catalog entry; hold no Azure or ICM suppression permission |
 | CosmosDB (regional) | `AlertRuleCatalogEntry` documents: the catalog (controller-owned `status`) with the suppression desired state (Admin-API-owned `suppression` member) on the same document |
-| fleet controller-manager | the alert suppression controller, in two reconcile modes: sync (every poll interval — catalog build and suppression rendering) and cleanup (every cleanup interval — retiring disappeared rules and auditing rendered rules) |
+| fleet controller-manager | the alert suppression controller: one reconcile pass every poll interval (default 30s) that catalogs new alert rules, renders suppressions, corrects drift, retires entries of rules missing upstream past the grace period (`retireAfter`, default 2h), and deletes orphaned rules |
 | Azure (dedicated APR resource group, `aprRG` config key) | rendered alert processing rules, tagged `aroHCPPurpose: alert-suppression-controller` |
 
 ## Usage
@@ -64,32 +64,47 @@ GET /admin/v1/alertrules/{scope}/{alertRuleName...}    # inspect one rule (incl.
 
 Expect **5–15 minutes** of propagation between a successful PUT and
 notifications actually being withheld: the request passes the Admin API, a
-controller sync, and an Azure write. The write bumps the entry's
+controller reconcile (every 30s by default), and an Azure write, after
+which Azure propagates the alert processing rule. The write bumps the entry's
 `generation`; the controller records the generation it has acted on
 (`observedGeneration`) and reports the outcome in the `Rendered` condition,
-which stays visible from the previous render until the next sync acts on
-the new declaration.
+which stays visible from the previous render until the next reconcile acts
+on the new declaration.
+
+Suppressions are rendered as soon as they are declared, including ones
+whose window has not opened yet: the rendered APRs carry the window as
+their schedule, so Azure starts and stops withholding notifications at the
+window bounds without any controller action. Declaring a suppression ahead
+of time therefore needs no propagation allowance at the window start.
+`Rendered=True` means the APRs exist, not that the window is open.
 
 ## Safeguards
 
 - **Scoped to a single alert rule.** Every PUT is validated against the alert
   rule catalog (maintained from the region's Prometheus rule groups); there is
   no way to suppress "all alerts" or an unknown rule.
-- **Time-bounded.** `end` must be in the future, and the window may span at
-  most 30 days. Extending a suppression requires re-declaring it, which
-  re-anchors the follow-up.
+- **Time-bounded.** `end` must be in the future, the window may span at
+  most 30 days, and `start` may be at most 30 days in the future (scheduled
+  suppressions hold APR capacity from declaration). Extending a suppression
+  requires re-declaring it, which re-anchors the follow-up.
 - **Self-liquidating.** `jira` and `reason` are mandatory. Azure enforces the
   window through the APR schedule, and the controller deletes rendered rules
   once the window elapses.
 - **Signal is preserved.** Suppressed alerts keep firing and stay visible in
   Azure Monitor and Grafana.
-- **Self-cleaning.** When an alert rule disappears upstream, the cleanup
-  mode deletes the rendered actual state first, then the catalog entry —
-  which retires the suppression declared on it with it — so no orphaned
-  suppression outlives its alert rule. Rendered rules of elapsed windows
-  are removed within one cleanup interval (default 1 hour; Azure enforces
-  the window through the rendered schedule independently, so the lag is
-  inert).
+- **Self-cleaning.** When an alert rule has been missing upstream for the
+  retirement grace period (`retireAfter`, default 2 hours), the controller
+  deletes the rendered actual state first, then the catalog entry — which
+  retires the suppression declared on it with it — so no orphaned
+  suppression outlives its alert rule. The grace period keeps a deployment
+  that briefly removes a rule (a rename, a move between groups) from
+  destroying its suppression; the entry's `status.missingSince` records
+  when the absence was first observed, and is cleared if the rule returns.
+  A rule group listing that holds no alert rule at all for a scope (more
+  likely an RBAC or configuration problem than every rule being removed)
+  skips retirement for that scope entirely. Rendered rules of ended windows
+  are removed, and rules that drifted from their declared form are
+  re-rendered, within one poll interval.
 - **Least privilege.** Only the fleet controller's workload identity holds
   suppression write access, and only on the resources it owns: Monitoring
   Contributor on the dedicated APR resource group and Monitoring Reader on
@@ -112,11 +127,12 @@ metrics):
 
 | Metric | Purpose |
 |---|---|
-| `alertsuppression_active` | suppressions currently in-window (labels: scope, alert_rule, owner) |
+| `alertsuppression_window_start_timestamp_seconds` / `alertsuppression_window_end_timestamp_seconds` | window bounds (Unix seconds) of each declared suppression whose window has not ended (labels: scope, alert_rule). Derive state at query time: active is `start <= time() < end`, scheduled is `start > time()`; series are removed by the next reconcile after the window ends, so filter on `end > time()` |
+| `alertsuppression_info` | Jira reference of each declared suppression whose window has not ended, always 1 (labels: scope, alert_rule, jira); join onto the window series on (scope, alert_rule) |
 | `alertsuppression_actual_rules` | rendered rule resources present (tracked against the 1000-per-subscription APR cap) |
 | `alertsuppression_stuck_rules` | rules persisting past their window that could not be deleted |
 | `alertsuppression_catalog_rules` | alert rules discovered per workspace (catalog size) |
-| `alertsuppression_reconcile_total` / `alertsuppression_reconcile_duration_seconds` | reconcile outcomes and latency per task (sync / cleanup); sync runs every poll interval, cleanup every cleanup interval |
+| `alertsuppression_reconcile_total` / `alertsuppression_reconcile_duration_seconds` | reconcile outcomes and latency; one pass (`task="reconcile"`) runs every poll interval |
 | `alertsuppression_api_requests_total` | Azure API request attempts by HTTP status code — each retried attempt included; attempts that fail without an HTTP response are recorded as `no_response` (recorded automatically by a per-retry pipeline policy in the ARM clients, not by call-site telemetry) |
 
 Alerts (in `fleet/alerts/fleet-prometheusRule.yaml`):
@@ -130,8 +146,9 @@ mask real alerts), `AlertSuppressionRuleCountNearCap`, and
 Suppressions are cleared early by a PUT with a null `"suppression"`
 member, or retire automatically when their window elapses (Azure enforces
 the schedule the controller renders) or when their alert rule disappears
-upstream — the controller's cleanup sequence removes the catalog entry and
-the suppression declared on it together. To disable the
+upstream for the retirement grace period — the controller's retirement
+sequence removes the catalog entry and the suppression declared on it
+together. To disable the
 feature per environment, empty the `fleet` chart's `alertSuppression.scopes`
 (the controller becomes a no-op); rendered rules can then be deleted manually
 by removing the `aroHCPPurpose: alert-suppression-controller`-tagged alert

@@ -46,12 +46,6 @@ func (c *armAPRClient) createOrUpdate(ctx context.Context, resourceGroupName str
 	return resp.AlertProcessingRule, err
 }
 
-// getByName returns one rendered alert processing rule by name.
-func (c *armAPRClient) getByName(ctx context.Context, resourceGroupName, ruleName string) (armalertprocessingrules.AlertProcessingRule, error) {
-	resp, err := c.client.GetByName(ctx, resourceGroupName, ruleName, nil)
-	return resp.AlertProcessingRule, err
-}
-
 // delete removes one rendered alert processing rule. An absent rule is the
 // desired state, so a 404 is treated as success; the API request policy
 // still records the 404, since it sees the raw response.
@@ -83,16 +77,10 @@ func (c *armAPRClient) listByResourceGroup(ctx context.Context, resourceGroupNam
 	return result, nil
 }
 
-// promRuleGroupLister lists and reads the region's Prometheus rule groups.
-// Listing is paged so callers can process (and release) one page of groups
-// at a time instead of holding the region's whole rule set in memory.
+// promRuleGroupLister lists the region's Prometheus rule groups.
 type promRuleGroupLister interface {
-	// forEachPage calls fn once per page of rule groups listed from the
-	// resource group, until fn returns false or the listing is exhausted.
-	forEachPage(ctx context.Context, resourceGroupName string, fn func(groups []armprometheusrulegroups.PrometheusRuleGroupResource) bool) error
-	// get returns one rule group by name; a missing group surfaces as a
-	// not-found error (see isNotFound).
-	get(ctx context.Context, resourceGroupName, name string) (armprometheusrulegroups.PrometheusRuleGroupResource, error)
+	// listByResourceGroup returns every rule group in the resource group.
+	listByResourceGroup(ctx context.Context, resourceGroupName string) ([]armprometheusrulegroups.PrometheusRuleGroupResource, error)
 }
 
 type armPromRuleGroupLister struct {
@@ -109,36 +97,24 @@ func newArmPromRuleGroupLister(subscriptionID string, credential azcore.TokenCre
 	return &armPromRuleGroupLister{client: client}, nil
 }
 
-func (c *armPromRuleGroupLister) forEachPage(ctx context.Context, resourceGroupName string, fn func(groups []armprometheusrulegroups.PrometheusRuleGroupResource) bool) error {
+func (c *armPromRuleGroupLister) listByResourceGroup(ctx context.Context, resourceGroupName string) ([]armprometheusrulegroups.PrometheusRuleGroupResource, error) {
 	pager := c.client.NewListByResourceGroupPager(resourceGroupName, nil)
+	var groups []armprometheusrulegroups.PrometheusRuleGroupResource
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		groups := make([]armprometheusrulegroups.PrometheusRuleGroupResource, 0, len(page.Value))
 		for _, group := range page.Value {
 			if group != nil {
 				groups = append(groups, *group)
 			}
 		}
-		if !fn(groups) {
-			return nil
-		}
 	}
-	return nil
-}
-
-func (c *armPromRuleGroupLister) get(ctx context.Context, resourceGroupName, name string) (armprometheusrulegroups.PrometheusRuleGroupResource, error) {
-	resp, err := c.client.Get(ctx, resourceGroupName, name, nil)
-	return resp.PrometheusRuleGroupResource, err
+	return groups, nil
 }
 
 func isNotFound(err error) bool {
 	var respErr *azcore.ResponseError
 	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
-}
-
-func toPtr[T any](v T) *T {
-	return &v
 }

@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -29,30 +31,57 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	azcorearm "github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+
+	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
 )
 
-// Reconcile task names, used as the "task" label of the reconcile metrics.
-// Each corresponds to one reconcile mode; a task fires once per mode run.
+// Reconcile metric label values. The "task" label has a single value
+// (every reconcile is one full pass); it is kept so dashboards and alerts
+// keyed on it need no change if passes are ever split again.
 const (
-	taskSync          = "sync"
-	taskCleanup       = "cleanup"
+	taskReconcile     = "reconcile"
 	taskResultSuccess = "success"
 	taskResultError   = "error"
 )
 
 var (
-	// activeSuppressions tracks the suppression state of every cataloged
-	// alert rule: 1 when a suppression is in-window, 0 when not. Emitting
-	// a series per catalog entry means the metric always has data (0 rather
-	// than absent series when nothing is suppressed). The Jira reference is
-	// deliberately not a label — it is free-form operator input with
-	// unbounded cardinality.
-	activeSuppressions = promauto.With(legacyregistry.Registerer()).NewGaugeVec(
+	// suppressionWindowStart and suppressionWindowEnd publish the window
+	// of every declared suppression whose window has not ended, as Unix
+	// timestamps. Exporting the bounds rather than derived durations keeps
+	// the values static between re-declarations, so they are exact however
+	// long ago they were published: dashboards and alerts derive whether a
+	// suppression is active or scheduled, and how long it has run or has
+	// left, from time() at query time. A series exists only while its
+	// entry declares an unended suppression; publishSuppressionMetrics
+	// maintains them per entry (there is no wholesale reset, so a scrape
+	// never observes a partially published set).
+	suppressionWindowStart = promauto.With(legacyregistry.Registerer()).NewGaugeVec(
 		prometheus.GaugeOpts{
-			Name: "alertsuppression_active",
-			Help: "1 when the alert rule has an in-window suppression, 0 otherwise. Always present for every cataloged rule.",
+			Name: "alertsuppression_window_start_timestamp_seconds",
+			Help: "Start of the declared suppression window of the alert rule, as a Unix timestamp. Present while the window has not ended.",
 		},
 		[]string{"scope", "alert_rule"},
+	)
+	suppressionWindowEnd = promauto.With(legacyregistry.Registerer()).NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "alertsuppression_window_end_timestamp_seconds",
+			Help: "End of the declared suppression window of the alert rule, as a Unix timestamp. Present while the window has not ended.",
+		},
+		[]string{"scope", "alert_rule"},
+	)
+
+	// suppressionInfo carries the Jira reference of every declared
+	// suppression whose window has not ended, info-metric style (the
+	// value is always 1), so dashboards can join it onto the window
+	// series. It is kept off the window series themselves: a Jira change
+	// replaces this series without disturbing them. Cardinality is bounded
+	// by the catalog: at most one series per suppressed alert rule.
+	suppressionInfo = promauto.With(legacyregistry.Registerer()).NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "alertsuppression_info",
+			Help: "Metadata of the declared suppression of the alert rule (always 1). Present while the window has not ended.",
+		},
+		[]string{"scope", "alert_rule", "jira"},
 	)
 
 	// actualRules tracks rendered rule resources present in the suppression
@@ -88,8 +117,7 @@ var (
 		[]string{"scope"},
 	)
 
-	// reconcileTotal counts reconcile outcomes per task (load / reconcile /
-	// finalize).
+	// reconcileTotal counts reconcile outcomes per task.
 	reconcileTotal = promauto.With(legacyregistry.Registerer()).NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "alertsuppression_reconcile_total",
@@ -113,13 +141,14 @@ var (
 	)
 
 	// reconcileDuration measures reconcile latency per task. Buckets must
-	// not use the Prometheus defaults (max 10s): the hourly cleanup task
-	// walks the whole alert rule catalog with per-rule Azure API calls,
-	// so a single cleanup pass can run well past 10s. Observations beyond
-	// the top bucket would land in +Inf and hide the true p99, so the
-	// buckets here extend to cover cleanup-scale durations while keeping
-	// fine granularity at sync-scale durations (sync runs every poll
-	// interval and is expected to stay in the low seconds).
+	// not use the Prometheus defaults (max 10s): a steady-state pass is
+	// three listings and stays in the low seconds, but a pass that acts on
+	// many entries (a new leader's first pass, a deployment that adds or
+	// removes many rules, mass re-rendering after drift) makes per-entry
+	// Azure and Cosmos writes and can run well past 10s. Observations
+	// beyond the top bucket would land in +Inf and hide the true p99, so
+	// the buckets extend to cover those passes while keeping fine
+	// granularity at steady-state durations.
 	reconcileDuration = promauto.With(legacyregistry.Registerer()).NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name: "alertsuppression_reconcile_duration_seconds",
@@ -145,6 +174,47 @@ var (
 		[]string{"api", "operation", "status_code"},
 	)
 )
+
+// publishedJira remembers the Jira label of each published suppressionInfo
+// series, keyed by (scope, alert rule), so a Jira change can replace the
+// old series after the new one is set — a scrape never sees neither.
+var publishedJira = struct {
+	sync.Mutex
+	byRule map[[2]string]string
+}{byRule: map[[2]string]string{}}
+
+// publishSuppressionMetrics brings the suppression series of one catalog
+// entry in line with its declaration: a suppression whose window has not
+// ended publishes its window bounds and Jira reference; a cleared or ended
+// suppression, or a retired entry (nil suppression), removes them. Series
+// are maintained per entry, never reset wholesale, so every scrape sees a
+// complete set.
+func publishSuppressionMetrics(scope, alertRuleName string, suppression *fleetapi.AlertSuppressionSpec, now time.Time) {
+	series := prometheus.Labels{"scope": scope, "alert_rule": alertRuleName}
+	key := [2]string{scope, alertRuleName}
+
+	publishedJira.Lock()
+	defer publishedJira.Unlock()
+	previousJira, published := publishedJira.byRule[key]
+
+	if suppression == nil || WindowEnded(now, suppression.End.Time) {
+		suppressionWindowStart.Delete(series)
+		suppressionWindowEnd.Delete(series)
+		if published {
+			suppressionInfo.DeleteLabelValues(scope, alertRuleName, previousJira)
+			delete(publishedJira.byRule, key)
+		}
+		return
+	}
+
+	suppressionWindowStart.With(series).Set(float64(suppression.Start.Unix()))
+	suppressionWindowEnd.With(series).Set(float64(suppression.End.Unix()))
+	suppressionInfo.WithLabelValues(scope, alertRuleName, suppression.Jira).Set(1)
+	if published && previousJira != suppression.Jira {
+		suppressionInfo.DeleteLabelValues(scope, alertRuleName, previousJira)
+	}
+	publishedJira.byRule[key] = suppression.Jira
+}
 
 // API names and operations for the apiRequestsTotal metric.
 const (

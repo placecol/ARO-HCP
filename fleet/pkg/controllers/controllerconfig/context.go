@@ -45,7 +45,7 @@ type ControllerContext struct {
 	// AlertSup* carries the alert suppression controller's
 	// configuration; an empty scope map leaves the controller a no-op.
 	AlertSupPollInterval    time.Duration
-	AlertSupCleanupInterval time.Duration
+	AlertSupRetireAfter     time.Duration
 	AlertSupScopes          map[string]string
 	AlertSupPromRuleGroupRG string
 	AlertSupAprRG           string

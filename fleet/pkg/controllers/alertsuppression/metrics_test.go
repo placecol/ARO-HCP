@@ -18,14 +18,18 @@ import (
 	"errors"
 	"net/http"
 	"testing"
-
-	"github.com/stretchr/testify/require"
-	"k8s.io/component-base/metrics/legacyregistry"
+	"time"
 
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/component-base/metrics/legacyregistry"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
+
+	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
 )
 
 // statusCodeTransport answers every request with the given status code.
@@ -46,6 +50,70 @@ type errorTransport struct{}
 
 func (errorTransport) Do(*http.Request) (*http.Response, error) {
 	return nil, errors.New("transport failure")
+}
+
+func TestPublishSuppressionMetrics(t *testing.T) {
+	t.Parallel()
+
+	now := mustTime(t, testClockTime)
+	spec := func(jira string, end time.Time) *fleetapi.AlertSuppressionSpec {
+		return &fleetapi.AlertSuppressionSpec{
+			Jira:  jira,
+			Start: metav1.Time{Time: now.Add(-time.Hour)},
+			End:   metav1.Time{Time: end},
+		}
+	}
+	// Each subtest owns a dedicated alert rule, keeping its series apart
+	// from every other (parallel) test publishing to the global gauges.
+	expectNone := func(t *testing.T, alertRule string) {
+		t.Helper()
+		require.Empty(t, gaugeSeries(t, suppressionWindowStart, testScope, alertRule))
+		require.Empty(t, gaugeSeries(t, suppressionWindowEnd, testScope, alertRule))
+		require.Empty(t, gaugeSeries(t, suppressionInfo, testScope, alertRule))
+	}
+
+	t.Run("an unended suppression publishes its window and jira", func(t *testing.T) {
+		t.Parallel()
+		const alertRule = "metrics-publish/Unended"
+		end := now.Add(time.Hour)
+		publishSuppressionMetrics(testScope, alertRule, spec("ARO-1", end), now)
+		require.Equal(t, map[string]float64{"": float64(now.Add(-time.Hour).Unix())}, gaugeSeries(t, suppressionWindowStart, testScope, alertRule))
+		require.Equal(t, map[string]float64{"": float64(end.Unix())}, gaugeSeries(t, suppressionWindowEnd, testScope, alertRule))
+		require.Equal(t, map[string]float64{"ARO-1": 1}, gaugeSeries(t, suppressionInfo, testScope, alertRule))
+	})
+
+	t.Run("a jira change replaces the info series", func(t *testing.T) {
+		t.Parallel()
+		const alertRule = "metrics-publish/JiraChange"
+		publishSuppressionMetrics(testScope, alertRule, spec("ARO-1", now.Add(time.Hour)), now)
+		publishSuppressionMetrics(testScope, alertRule, spec("ARO-2", now.Add(time.Hour)), now)
+		require.Equal(t, map[string]float64{"ARO-2": 1}, gaugeSeries(t, suppressionInfo, testScope, alertRule),
+			"only the current jira has a series")
+	})
+
+	t.Run("a cleared suppression removes its series", func(t *testing.T) {
+		t.Parallel()
+		const alertRule = "metrics-publish/Cleared"
+		publishSuppressionMetrics(testScope, alertRule, spec("ARO-1", now.Add(time.Hour)), now)
+		publishSuppressionMetrics(testScope, alertRule, nil, now)
+		expectNone(t, alertRule)
+	})
+
+	t.Run("an ended suppression removes its series", func(t *testing.T) {
+		t.Parallel()
+		const alertRule = "metrics-publish/Ended"
+		end := now.Add(time.Hour)
+		publishSuppressionMetrics(testScope, alertRule, spec("ARO-1", end), now)
+		publishSuppressionMetrics(testScope, alertRule, spec("ARO-1", end), end)
+		expectNone(t, alertRule)
+	})
+
+	t.Run("an ended suppression publishes nothing", func(t *testing.T) {
+		t.Parallel()
+		const alertRule = "metrics-publish/AlreadyEnded"
+		publishSuppressionMetrics(testScope, alertRule, spec("ARO-1", now.Add(-time.Minute)), now)
+		expectNone(t, alertRule)
+	})
 }
 
 func TestClassifyAPIRequest(t *testing.T) {
@@ -195,11 +263,6 @@ func TestAPIRequestPolicyRecordsStatusCodes(t *testing.T) {
 	_, err = client.createOrUpdate(ctx, testResourceGrp, rule)
 	require.NoError(t, err)
 	require.Equal(t, before+1, counter(operationCreate, "200"))
-
-	before = counter(operationGet, "200")
-	_, err = client.getByName(ctx, testResourceGrp, *rule.Name)
-	require.NoError(t, err)
-	require.Equal(t, before+1, counter(operationGet, "200"))
 
 	before = counter(operationDelete, "200")
 	err = client.delete(ctx, testResourceGrp, *rule.Name)

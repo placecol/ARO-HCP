@@ -71,7 +71,7 @@ type Manager struct {
 	NodePoolProfile         *compute.Profile
 	NodePoolZones           []string
 	AlertSupPollInterval    time.Duration
-	AlertSupCleanupInterval time.Duration
+	AlertSupRetireAfter     time.Duration
 	AlertSupScopes          map[string]string
 	AlertSupPromRuleGroupRG string
 	AlertSupAprRG           string

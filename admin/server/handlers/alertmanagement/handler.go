@@ -46,6 +46,11 @@ const (
 	maxPutBodyBytes int64 = 1 << 20 // 1 MiB
 
 	maxSuppressionWindow = 30 * 24 * time.Hour
+	// maxSuppressionLeadTime bounds how far ahead a suppression may be
+	// scheduled. Suppressions are rendered at declaration, so a scheduled
+	// suppression holds alert processing rule capacity (capped per
+	// subscription) from the moment it is declared.
+	maxSuppressionLeadTime = 30 * 24 * time.Hour
 
 	maxJiraLength   = 64
 	maxReasonLength = 1024
@@ -88,6 +93,9 @@ type AlertRule struct {
 	// Suppression is the operator-declared desired state, or null when the
 	// rule is not suppressed.
 	Suppression *AlertRuleSuppression `json:"suppression"`
+	// RenderedAPRs names the alert processing rules the controller has
+	// rendered for the suppression (one per filter shard).
+	RenderedAPRs []string `json:"renderedAPRs,omitempty"`
 	// Conditions tracks the reconciliation of the suppression into actual
 	// state (the "Rendered" condition).
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
@@ -135,8 +143,9 @@ type AlertRulePutRequestSuppression struct {
 	Jira string `json:"jira"`
 	// Reason is the operator-supplied justification.
 	Reason string `json:"reason"`
-	// Start/End bound the suppression window (RFC 3339, UTC). End must be in
-	// the future and at most maxSuppressionWindow after start.
+	// Start/End bound the suppression window (RFC 3339, UTC). Start must be
+	// at most maxSuppressionLeadTime in the future; end must be in the
+	// future and at most maxSuppressionWindow after start.
 	Start time.Time `json:"start"`
 	End   time.Time `json:"end"`
 }
@@ -151,24 +160,19 @@ func (h *AlertRuleListHandler) ServeHTTP(w http.ResponseWriter, request *http.Re
 	}
 
 	// The route is scoped, so the list is a single-partition query over the
-	// scope's entire catalog, one page at a time.
+	// scope's entire catalog.
+	iterator, err := h.fleetDBClient.AlertRuleCatalogEntries(scope).List(ctx, nil)
+	if err != nil {
+		return utils.TrackError(err)
+	}
 	entries := make([]*fleetapi.AlertRuleCatalogEntry, 0)
-	lister := h.fleetDBClient.AlertDocumentsInScope(scope)
-	continuationToken := ""
-	for {
-		page, err := lister.Page(ctx, continuationToken, fleetcosmosstorage.AlertEntriesAll, time.Time{})
-		if err != nil {
-			return utils.TrackError(err)
+	for _, entry := range iterator.Items(ctx) {
+		if entry != nil && entry.ResourceID != nil {
+			entries = append(entries, entry)
 		}
-		for _, entry := range page.Entries {
-			if entry != nil && entry.ResourceID != nil {
-				entries = append(entries, entry)
-			}
-		}
-		if page.NextContinuationToken == "" {
-			break
-		}
-		continuationToken = page.NextContinuationToken
+	}
+	if err := iterator.GetError(); err != nil {
+		return utils.TrackError(err)
 	}
 	slices.SortFunc(entries, func(a, b *fleetapi.AlertRuleCatalogEntry) int {
 		return strings.Compare(a.Status.AlertRuleName, b.Status.AlertRuleName)
@@ -290,6 +294,10 @@ func validatePutRequest(body AlertRulePutRequestSuppression, now time.Time) erro
 		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
 			"suppression window must be at most %s; re-declare the suppression to extend it", maxSuppressionWindow)
 	}
+	if body.Start.Sub(now) > maxSuppressionLeadTime {
+		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
+			"\"start\" must be at most %s in the future", maxSuppressionLeadTime)
+	}
 	if len(body.Filters) > maxFilters {
 		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
 			"\"filters\" must contain at most %d values", maxFilters)
@@ -346,6 +354,7 @@ func summarizeAlertRule(entry *fleetapi.AlertRuleCatalogEntry) AlertRule {
 	rule := AlertRule{
 		Scope:         entry.Status.Scope,
 		AlertRuleName: entry.Status.AlertRuleName,
+		RenderedAPRs:  entry.Status.RenderedAPRs,
 		Conditions:    entry.Status.Conditions,
 	}
 	if entry.Suppression != nil {

@@ -27,17 +27,17 @@ import (
 func TestValidate(t *testing.T) {
 	validOptions := func() *RawControllerOptions {
 		return &RawControllerOptions{
-			CloudEnvironment:        "AzurePublicCloud",
-			Region:                  "westus3",
-			CosmosURL:               "https://cosmos.example.com",
-			CosmosName:              "fleet-db",
-			ClustersServiceURL:      "https://cs.example.com",
-			KubeNamespace:           "fleet-system",
-			HealthzListenAddress:    ":8080",
-			MetricsListenAddress:    ":8081",
-			LeaderElectionID:        "fleet-controller",
-			AlertSupPollInterval:    time.Minute,
-			AlertSupCleanupInterval: time.Hour,
+			CloudEnvironment:     "AzurePublicCloud",
+			Region:               "westus3",
+			CosmosURL:            "https://cosmos.example.com",
+			CosmosName:           "fleet-db",
+			ClustersServiceURL:   "https://cs.example.com",
+			KubeNamespace:        "fleet-system",
+			HealthzListenAddress: ":8080",
+			MetricsListenAddress: ":8081",
+			LeaderElectionID:     "fleet-controller",
+			AlertSupPollInterval: time.Minute,
+			AlertSupRetireAfter:  time.Hour,
 			AlertSupScopeAMWs: []string{
 				"hcps=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/hcps-test",
 				"services=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/services-test",

@@ -69,6 +69,10 @@ func (in *AlertRuleCatalogEntryStatus) DeepCopyInto(out *AlertRuleCatalogEntrySt
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
+	if in.MissingSince != nil {
+		in, out := &in.MissingSince, &out.MissingSince
+		*out = (*in).DeepCopy()
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]v1.Condition, len(*in))

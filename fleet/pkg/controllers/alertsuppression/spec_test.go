@@ -29,18 +29,14 @@ import (
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
 )
 
-func TestIsInWindow(t *testing.T) {
+func TestWindowEnded(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	start := now.Add(-time.Hour)
-	end := now.Add(time.Hour)
 
-	require.True(t, IsInWindow(now, start, end), "inside the window")
-	require.True(t, IsInWindow(start, start, end), "the start boundary is included")
-	require.False(t, IsInWindow(end, start, end), "the end boundary is excluded")
-	require.False(t, IsInWindow(now, now.Add(time.Hour), now.Add(2*time.Hour)), "before start")
-	require.False(t, IsInWindow(now, now.Add(-2*time.Hour), now.Add(-time.Hour)), "after end")
+	require.False(t, WindowEnded(now, now.Add(time.Hour)), "an open or scheduled window has not ended")
+	require.True(t, WindowEnded(now, now), "the end boundary is excluded from the window")
+	require.True(t, WindowEnded(now, now.Add(-time.Hour)), "after end")
 }
 
 func TestShardFilters(t *testing.T) {

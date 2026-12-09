@@ -69,7 +69,7 @@ func (m *Manager) newControllerContext(ctx context.Context) controllerconfig.Con
 		AMWWorkspaceResourceIDs:             m.AMWWorkspaceResourceIDs,
 		AMWScalingPollInterval:              m.AMWScalingPollInterval,
 		AlertSupPollInterval:                m.AlertSupPollInterval,
-		AlertSupCleanupInterval:             m.AlertSupCleanupInterval,
+		AlertSupRetireAfter:                 m.AlertSupRetireAfter,
 		AlertSupScopes:                      m.AlertSupScopes,
 		AlertSupPromRuleGroupRG:             m.AlertSupPromRuleGroupRG,
 		AlertSupAprRG:                       m.AlertSupAprRG,

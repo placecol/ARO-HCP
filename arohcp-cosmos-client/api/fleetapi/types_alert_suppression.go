@@ -21,8 +21,9 @@ import (
 )
 
 // ConditionTypeAlertSuppressionRendered reports whether the alert suppression
-// controller has successfully rendered an in-window suppression into actual
-// state (alert processing rules in the regional resource group).
+// controller has successfully rendered a suppression whose window has not
+// ended into actual state (alert processing rules in the regional resource
+// group, which enforce the window through their own schedule).
 const ConditionTypeAlertSuppressionRendered = "Rendered"
 
 // AlertRuleCatalogEntry is a document in the Fleet container recording one
@@ -58,7 +59,8 @@ type AlertRuleCatalogEntry struct {
 	// suppressed. Suppressed alerts keep firing and stay visible in Azure
 	// Monitor; the controller reconciles this desired state into actual
 	// state — alert processing rules that remove action groups for matching
-	// alerts — which only exists while the suppression is in-window.
+	// alerts — which exists from declaration until the window ends (the
+	// rules carry the window as their schedule, so Azure enforces it).
 	// Written by: Admin API PUT AlertRule (Suppress, including the null
 	// clear)
 	//
@@ -104,10 +106,21 @@ type AlertRuleCatalogEntryStatus struct {
 	// +optional
 	RenderedAPRs []string `json:"renderedAPRs,omitempty"`
 
+	// MissingSince is when the controller first observed the alert rule
+	// absent from the region's Prometheus rule groups, or nil while it is
+	// present. The entry — and the suppression declared on it — is retired
+	// once the rule has been missing for the controller's retirement grace
+	// period, so a deployment that briefly removes a rule does not destroy
+	// its suppression.
+	// Written by: AlertSuppressionController
+	//
+	// +optional
+	MissingSince *metav1.Time `json:"missingSince,omitempty"`
+
 	// Conditions tracks the reconciliation of the suppression into actual
 	// state. Known condition types: "Rendered" — True while the controller
-	// has rendered the in-window suppression into the suppression
-	// mechanism.
+	// has rendered the suppression (whose window has not ended) into the
+	// suppression mechanism.
 	// Written by: AlertSuppressionController
 	//
 	// +optional
@@ -117,8 +130,9 @@ type AlertRuleCatalogEntryStatus struct {
 // AlertSuppressionSpec contains the desired state of a suppression of one
 // alert rule's notifications, carried on the alert rule's catalog entry. The
 // Admin API is the sole writer of this section; the controller never
-// modifies it (it deletes whole catalog entries during cleanup of alert
-// rules that disappeared upstream, which retires the suppression with it).
+// modifies it (it deletes whole catalog entries when retiring alert rules
+// missing upstream past the grace period, which retires the suppression
+// with it).
 type AlertSuppressionSpec struct {
 	// Filters narrows the suppression to alerts whose alert context
 	// contains one of these substrings (e.g. cluster IDs). An empty list
