@@ -90,6 +90,8 @@ func NewAlertRulePutHandler(fleetDBClient fleetcosmosstorage.FleetDBClient) *Ale
 type AlertRule struct {
 	Scope         string `json:"scope"`
 	AlertRuleName string `json:"alertRuleName"`
+	// Generation identifies the current declaration, including a clear.
+	Generation int64 `json:"generation"`
 	// Suppression is the operator-declared desired state, or null when the
 	// rule is not suppressed.
 	Suppression *AlertRuleSuppression `json:"suppression"`
@@ -97,7 +99,8 @@ type AlertRule struct {
 	// rendered for the suppression (one per filter shard).
 	RenderedAPRs []string `json:"renderedAPRs,omitempty"`
 	// Conditions tracks the reconciliation of the suppression into actual
-	// state (the "Rendered" condition).
+	// state (the "Rendered" condition). The condition applies to the
+	// declaration identified by its ObservedGeneration.
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
@@ -230,7 +233,9 @@ func (h *AlertRulePutHandler) ServeHTTP(w http.ResponseWriter, request *http.Req
 
 	updated := existing.DeepCopy()
 	setSuppression(updated, body.Suppression)
-	entry, err := h.fleetDBClient.AlertRuleCatalogEntries(existing.Status.Scope).Replace(ctx, updated, nil)
+	// The path scope is validated; the stored Status.Scope is not, and the
+	// CRUD constructor panics on an invalid scope.
+	entry, err := h.fleetDBClient.AlertRuleCatalogEntries(scope).Replace(ctx, updated, nil)
 	if err != nil {
 		if cosmosstorageutils.IsPreconditionFailedError(err) || cosmosstorageutils.IsConflictError(err) {
 			return coreapi.NewCloudError(http.StatusConflict, coreapi.CloudErrorCodeConflict, "",
@@ -282,9 +287,9 @@ func validatePutRequest(body AlertRulePutRequestSuppression, now time.Time) erro
 		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
 			"\"reason\" must be at most %d characters", maxReasonLength)
 	}
-	if body.End.Before(body.Start) {
+	if !body.End.After(body.Start) {
 		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
-			"\"end\" must not be before \"start\"")
+			"\"end\" must be after \"start\"")
 	}
 	if !body.End.After(now) {
 		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
@@ -354,6 +359,7 @@ func summarizeAlertRule(entry *fleetapi.AlertRuleCatalogEntry) AlertRule {
 	rule := AlertRule{
 		Scope:         entry.Status.Scope,
 		AlertRuleName: entry.Status.AlertRuleName,
+		Generation:    entry.Generation,
 		RenderedAPRs:  entry.Status.RenderedAPRs,
 		Conditions:    entry.Status.Conditions,
 	}

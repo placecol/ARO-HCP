@@ -801,6 +801,7 @@ type AlertRuleRequestSuppression struct {
 type AlertRule struct {
 	Scope         string                `json:"scope"`
 	AlertRuleName string                `json:"alertRuleName"`
+	Generation    int64                 `json:"generation"`
 	Suppression   *AlertRuleSuppression `json:"suppression"`
 	// RenderedAPRs names the alert processing rules the fleet controller
 	// has rendered for the suppression (one per filter shard).

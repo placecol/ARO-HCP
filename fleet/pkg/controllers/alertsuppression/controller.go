@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/prometheusrulegroups/armprometheusrulegroups"
 
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
+	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/apihelpers/fleetapihelpers"
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/storage/cosmosstorageutils"
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/storage/fleetcosmosstorage"
 	fleetcontrollers "github.com/Azure/ARO-HCP/fleet/pkg/controllers/base"
@@ -309,8 +311,29 @@ func (c *Controller) processNextWorkItem(ctx context.Context) bool {
 func (c *Controller) syncOnce(ctx context.Context, _ string) error {
 	logger := utils.LoggerFromContext(ctx)
 	return c.runTask(taskReconcile, func() error {
-		return c.reconcile(ctx, logger)
+		return recoverPanic(ctx, func() error {
+			return c.reconcile(ctx, logger)
+		})
 	})
+}
+
+var errRecoveredPanic = errors.New("recovered from panic")
+
+// recoverPanic runs fn and converts a panic on this goroutine into an error,
+// so a bug in this controller fails the pass (and is retried) instead of
+// crashing the fleet controller-manager and every controller in it. The
+// registered panic handlers still run, so the panic is logged and counted in
+// panic_total (FleetControllerPanic).
+func recoverPanic(ctx context.Context, fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			for _, handler := range utilruntime.PanicHandlers {
+				handler(ctx, r)
+			}
+			err = fmt.Errorf("%w: %v\n%s", errRecoveredPanic, r, debug.Stack())
+		}
+	}()
+	return fn()
 }
 
 func (c *Controller) runTask(task string, fn func() error) error {
@@ -330,15 +353,20 @@ func (c *Controller) runTask(task string, fn func() error) error {
 
 // passCounters accumulates a reconcile pass's gauge contributions.
 type passCounters struct {
-	// converged counts rendered rules that currently match their desired
-	// form.
-	converged int
+	// present tracks the names of the controller's alert processing rules
+	// that exist in the resource group: seeded from the pass's listing and
+	// kept current as rules are created and deleted. Its size is what the
+	// per-subscription cap is measured against.
+	present map[string]struct{}
 	// stuck counts rendered rules that could not be deleted.
 	stuck int
 }
 
+func (p *passCounters) created(name string) { p.present[name] = struct{}{} }
+func (p *passCounters) deleted(name string) { delete(p.present, name) }
+
 func (p *passCounters) publish(c *Controller) {
-	actualRules.WithLabelValues(Mechanism, c.subscription).Set(float64(p.converged))
+	actualRules.WithLabelValues(Mechanism, c.subscription).Set(float64(len(p.present)))
 	stuckRules.WithLabelValues(Mechanism, c.subscription).Set(float64(p.stuck))
 }
 
@@ -411,13 +439,14 @@ func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 		actual:  make(map[string]armalertprocessingrules.AlertProcessingRule),
 		claimed: make(map[string]struct{}),
 	}
+	counters := &passCounters{present: make(map[string]struct{})}
 	for _, rule := range aprs {
 		if rule.Name != nil && IsOwnedAPR(rule) {
 			state.actual[*rule.Name] = rule
+			counters.created(*rule.Name)
 		}
 	}
 
-	counters := &passCounters{}
 	for _, scope := range c.scopes {
 		entries, listed := catalogs[scope.name]
 		if !listed {
@@ -435,6 +464,14 @@ func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 		}
 
 		for _, entry := range entries {
+			if err := validateCatalogEntry(scope.name, entry); err != nil {
+				// Never act on a document whose identity does not hold up:
+				// leave its rendered rules alone (their own schedule still
+				// expires them) rather than treat them as orphans.
+				logger.Error(err, "Skipping malformed catalog entry", "scope", scope.name, "resourceID", entry.ResourceID.String())
+				state.claim(entry.Status.RenderedAPRs...)
+				continue
+			}
 			_, present := rules[strings.ToLower(entry.Status.AlertRuleName)]
 			if !present && isUncertain(entry.Status.AlertRuleName, uncertainGroups) {
 				present = true // its group could not be attributed to a scope this pass
@@ -452,10 +489,7 @@ func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 				logger.Info("Alert rule missing upstream, retiring after the grace period unless it returns",
 					"scope", scope.name, "alertRuleName", entry.Status.AlertRuleName, "retireAfter", c.retireAfter)
 			case now.Sub(missingSince.Time) >= c.retireAfter:
-				// Retirement deletes the entry's own rendered rules; claim
-				// them so the orphan scan does not act on them again.
-				state.claim(entry.Status.RenderedAPRs...)
-				if err := c.retireEntry(ctx, logger, entry, counters); err != nil {
+				if err := c.retireEntry(ctx, logger, entry, state, counters); err != nil {
 					errs = append(errs, fmt.Errorf("retiring catalog entry %q: %w", entry.ResourceID.String(), err))
 				}
 				continue
@@ -521,6 +555,24 @@ func isUncertain(alertRuleName string, uncertainGroups map[string]struct{}) bool
 	return ok
 }
 
+// validateCatalogEntry checks that a listed catalog entry's stored identity is
+// consistent with the scope it was listed under and with its own resource ID.
+// Every later step (storage calls keyed by Status.Scope, rendered rule names
+// and conditions keyed by Status.AlertRuleName) relies on this.
+func validateCatalogEntry(scope string, entry *fleetapi.AlertRuleCatalogEntry) error {
+	if entry.Status.Scope != scope {
+		return fmt.Errorf("catalog entry scope %q does not match the listed scope %q", entry.Status.Scope, scope)
+	}
+	want, err := fleetapihelpers.ToAlertRuleCatalogEntryResourceIDString(scope, entry.Status.AlertRuleName)
+	if err != nil {
+		return fmt.Errorf("catalog entry has an invalid identity: %w", err)
+	}
+	if !strings.EqualFold(want, entry.ResourceID.String()) {
+		return fmt.Errorf("catalog entry identity %q does not match its resource ID", want)
+	}
+	return nil
+}
+
 // catalogNewRules creates the catalog entries of listed alert rules the
 // scope's catalog does not hold yet. A conflict means the entry exists
 // after all — another writer won a race, or a just-retired entry's
@@ -535,7 +587,15 @@ func (c *Controller) catalogNewRules(ctx context.Context, logger logr.Logger, sc
 		if _, ok := cataloged[key]; ok {
 			continue
 		}
-		_, err := c.fleetDBClient.AlertRuleCatalogEntries(scope).Create(ctx, fleetcosmosstorage.NewAlertRuleCatalogEntry(scope, alertRuleName), nil)
+		entry, err := fleetcosmosstorage.NewAlertRuleCatalogEntry(scope, alertRuleName)
+		if err != nil {
+			// The name comes from upstream and cannot be encoded as a
+			// catalog entry; it stays unsuppressible. This is not a
+			// transient failure, so it does not fail the pass.
+			logger.Error(err, "Skipping alert rule that cannot be cataloged", "scope", scope, "alertRuleName", alertRuleName)
+			continue
+		}
+		_, err = c.fleetDBClient.AlertRuleCatalogEntries(scope).Create(ctx, entry, nil)
 		switch {
 		case err == nil:
 			logger.Info("Cataloged alert rule", "scope", scope, "alertRuleName", alertRuleName)
@@ -573,12 +633,23 @@ func (c *Controller) catalogEntries(ctx context.Context, scope string) ([]*fleet
 // first, then the catalog entry — which retires the suppression declared
 // on it with it. Each step is idempotent so partial retirements converge
 // on subsequent passes.
-func (c *Controller) retireEntry(ctx context.Context, logger logr.Logger, entry *fleetapi.AlertRuleCatalogEntry, counters *passCounters) error {
+func (c *Controller) retireEntry(ctx context.Context, logger logr.Logger, entry *fleetapi.AlertRuleCatalogEntry, state *renderState, counters *passCounters) error {
 	logger.Info("Alert rule missing upstream past the grace period, retiring catalog entry",
 		"scope", entry.Status.Scope, "alertRuleName", entry.Status.AlertRuleName)
 
-	// 1. Delete the rendered actual state first.
-	if err := c.deleteAPRs(ctx, entry.Status.RenderedAPRs, counters); err != nil {
+	// 1. Delete the rendered actual state first. Use the Azure listing of
+	// owned rules: a partial render or failed status write can leave shards
+	// that were never recorded in Cosmos. Claim them so orphan cleanup does
+	// not also try to delete them in this pass.
+	var names []string
+	for name, rule := range state.actual {
+		if strings.EqualFold(deref(rule.Tags[scopeTagKey]), entry.Status.Scope) &&
+			strings.EqualFold(deref(rule.Tags[alertRuleTagKey]), entry.Status.AlertRuleName) {
+			names = append(names, name)
+		}
+	}
+	state.claim(names...)
+	if err := c.deleteAPRs(ctx, names, counters); err != nil {
 		return fmt.Errorf("deleting rendered rules: %w", err)
 	}
 	// 2. Delete the catalog entry (and with it the suppression declared
@@ -698,7 +769,6 @@ func (c *Controller) renderAPRs(ctx context.Context, desired map[string]armalert
 	for name, want := range desired {
 		names = append(names, name)
 		if actual, ok := state.actual[name]; ok && APRMatchesDesired(actual, want) {
-			counters.converged++
 			continue
 		}
 		created, createErr := c.aprClient.createOrUpdate(ctx, c.aprRG, want)
@@ -707,9 +777,8 @@ func (c *Controller) renderAPRs(ctx context.Context, desired map[string]armalert
 			converged = false
 			continue
 		}
-		if APRMatchesDesired(created, want) {
-			counters.converged++
-		} else {
+		counters.created(name)
+		if !APRMatchesDesired(created, want) {
 			converged = false
 		}
 	}
@@ -726,7 +795,9 @@ func (c *Controller) deleteAPRs(ctx context.Context, names []string, counters *p
 		if err != nil {
 			counters.stuck++
 			errs = append(errs, fmt.Errorf("deleting alert processing rule %q: %w", name, err))
+			continue
 		}
+		counters.deleted(name)
 	}
 	return errors.Join(errs...)
 }
@@ -757,6 +828,7 @@ func (c *Controller) removeOrphanAPRs(ctx context.Context, logger logr.Logger, s
 			errs = append(errs, fmt.Errorf("deleting orphaned alert processing rule %q: %w", name, err))
 			continue
 		}
+		counters.deleted(name)
 		logger.Info("Deleted orphaned alert processing rule", "rule", name)
 	}
 	return errs
@@ -798,6 +870,7 @@ func (c *Controller) amwForScope(scope string) string {
 func setRenderedCondition(entry *fleetapi.AlertRuleCatalogEntry, now time.Time, status metav1.ConditionStatus, reason, message string) {
 	meta.SetStatusCondition(&entry.Status.Conditions, metav1.Condition{
 		Type:               fleetapi.ConditionTypeAlertSuppressionRendered,
+		ObservedGeneration: entry.Generation,
 		Status:             status,
 		Reason:             reason,
 		Message:            message,

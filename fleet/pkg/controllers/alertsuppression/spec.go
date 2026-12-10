@@ -247,7 +247,7 @@ func APRMatchesDesired(actual, desired armalertprocessingrules.AlertProcessingRu
 	}
 	if derefBool(ap.Enabled) != derefBool(dp.Enabled) ||
 		deref(ap.Description) != deref(dp.Description) ||
-		!equalStringSets(ap.Scopes, dp.Scopes) ||
+		!equalResourceIDSets(ap.Scopes, dp.Scopes) ||
 		!equalConditions(ap.Conditions, dp.Conditions) ||
 		!hasRemoveAllActionGroups(ap.Actions) ||
 		len(ap.Actions) != len(dp.Actions) ||
@@ -305,17 +305,20 @@ func hasRemoveAllActionGroups(actions []armalertprocessingrules.ActionClassifica
 	return false
 }
 
-func equalStringSets(actual, desired []*string) bool {
+// equalResourceIDSets compares resource ID lists order- and
+// case-insensitively: ARM resource IDs are case-insensitive, and ARM may echo
+// them back in a different casing than was sent.
+func equalResourceIDSets(actual, desired []*string) bool {
 	if len(actual) != len(desired) {
 		return false
 	}
 	a := make([]string, 0, len(actual))
 	d := make([]string, 0, len(desired))
 	for _, v := range actual {
-		a = append(a, deref(v))
+		a = append(a, strings.ToLower(deref(v)))
 	}
 	for _, v := range desired {
-		d = append(d, deref(v))
+		d = append(d, strings.ToLower(deref(v)))
 	}
 	sortStrings(a)
 	sortStrings(d)

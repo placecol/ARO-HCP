@@ -578,9 +578,8 @@ var _ = Describe("SRE", func() {
 			// The controller renders the declared suppression into alert
 			// processing rules on its next reconcile, recording their names
 			// in the catalog entry's status and reporting the outcome on the
-			// Rendered condition. The six filters shard across two rules,
-			// so two rendered rules also prove the controller acted on the
-			// update rather than the original (single-rule) declaration.
+			// Rendered condition. Its observed generation must match the
+			// update, and the six filters must shard across two rules.
 			const expectedAPRCount = 2
 			var lastRenderState string
 			Eventually(func(g Gomega) {
@@ -589,8 +588,8 @@ var _ = Describe("SRE", func() {
 				rendered := meta.FindStatusCondition(rule.Conditions, fleetapi.ConditionTypeAlertSuppressionRendered)
 				renderState := fmt.Sprintf("renderedAPRs=%v condition=<none>", rule.RenderedAPRs)
 				if rendered != nil {
-					renderState = fmt.Sprintf("renderedAPRs=%v condition=%s (reason %q: %s)",
-						rule.RenderedAPRs, rendered.Status, rendered.Reason, rendered.Message)
+					renderState = fmt.Sprintf("renderedAPRs=%v condition=%s observedGeneration=%d (reason %q: %s)",
+						rule.RenderedAPRs, rendered.Status, rendered.ObservedGeneration, rendered.Reason, rendered.Message)
 				}
 				if renderState != lastRenderState {
 					GinkgoLogr.Info("alert suppression render state",
@@ -599,6 +598,8 @@ var _ = Describe("SRE", func() {
 				}
 				g.Expect(rendered).NotTo(BeNil(), "alert rule %q has no %s condition yet",
 					alertRuleName, fleetapi.ConditionTypeAlertSuppressionRendered)
+				g.Expect(rendered.ObservedGeneration).To(Equal(updated.Generation),
+					"alert rule %q render condition must reflect generation %d from the update", alertRuleName, updated.Generation)
 				g.Expect(rendered.Status).To(Equal(metav1.ConditionTrue),
 					"alert rule %q %s condition is %s (reason %q: %s), expected True",
 					alertRuleName, rendered.Type, rendered.Status, rendered.Reason, rendered.Message)

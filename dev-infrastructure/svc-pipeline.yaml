@@ -93,11 +93,6 @@ resourceGroups:
     dependsOn:
     - resourceGroup: service
       step: cluster
-    # The Event Hub Data Sender assignment targets the alert events hub, which
-    # the auditLogs output step resolves (and the region pipeline creates), so
-    # gate on it to avoid a ParentResourceNotFound on fresh environments.
-    - resourceGroup: auditLogs
-      step: output
 - name: apr
   resourceGroup: '{{ .aprRG }}'
   subscription: '{{ .svc.subscription.key }}'

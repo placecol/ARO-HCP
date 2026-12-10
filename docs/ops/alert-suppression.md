@@ -27,7 +27,7 @@ Components:
 | Admin API routes (`/admin/v1/alertrules`) | read the alert rule catalog, write the suppression member of the catalog entry; hold no Azure or ICM suppression permission |
 | CosmosDB (regional) | `AlertRuleCatalogEntry` documents: the catalog (controller-owned `status`) with the suppression desired state (Admin-API-owned `suppression` member) on the same document |
 | fleet controller-manager | the alert suppression controller: one reconcile pass every poll interval (default 30s) that catalogs new alert rules, renders suppressions, corrects drift, retires entries of rules missing upstream past the grace period (`retireAfter`, default 2h), and deletes orphaned rules |
-| Azure (dedicated APR resource group, `aprRG` config key) | rendered alert processing rules, tagged `aroHCPPurpose: alert-suppression-controller` |
+| Azure (dedicated APR resource group, `aprRG` config key) | rendered alert processing rules, tagged `aroHCPPurpose: fleet-alertsuppression-controller` |
 
 ## Usage
 
@@ -65,11 +65,12 @@ GET /admin/v1/alertrules/{scope}/{alertRuleName...}    # inspect one rule (incl.
 Expect **5–15 minutes** of propagation between a successful PUT and
 notifications actually being withheld: the request passes the Admin API, a
 controller reconcile (every 30s by default), and an Azure write, after
-which Azure propagates the alert processing rule. The write bumps the entry's
-`generation`; the controller records the generation it has acted on
-(`observedGeneration`) and reports the outcome in the `Rendered` condition,
-which stays visible from the previous render until the next reconcile acts
-on the new declaration.
+which Azure propagates the alert processing rule. The API returns the entry's
+`generation`, which increases on each PUT. To check the outcome of your PUT,
+poll GET until the `Rendered` condition's `observedGeneration` matches the
+generation returned by the PUT. Until then, the condition may still describe
+the previous declaration. A matching condition reports success or failure
+for your generation.
 
 Suppressions are rendered as soon as they are declared, including ones
 whose window has not opened yet: the rendered APRs carry the window as
@@ -129,7 +130,7 @@ metrics):
 |---|---|
 | `alertsuppression_window_start_timestamp_seconds` / `alertsuppression_window_end_timestamp_seconds` | window bounds (Unix seconds) of each declared suppression whose window has not ended (labels: scope, alert_rule). Derive state at query time: active is `start <= time() < end`, scheduled is `start > time()`; series are removed by the next reconcile after the window ends, so filter on `end > time()` |
 | `alertsuppression_info` | Jira reference of each declared suppression whose window has not ended, always 1 (labels: scope, alert_rule, jira); join onto the window series on (scope, alert_rule) |
-| `alertsuppression_actual_rules` | rendered rule resources present (tracked against the 1000-per-subscription APR cap) |
+| `alertsuppression_actual_rules` | controller-owned alert processing rules present in the APR resource group (tracked against the 1000-per-subscription APR cap; rules the controller does not own are not counted) |
 | `alertsuppression_stuck_rules` | rules persisting past their window that could not be deleted |
 | `alertsuppression_catalog_rules` | alert rules discovered per workspace (catalog size) |
 | `alertsuppression_reconcile_total` / `alertsuppression_reconcile_duration_seconds` | reconcile outcomes and latency; one pass (`task="reconcile"`) runs every poll interval |
@@ -148,8 +149,4 @@ member, or retire automatically when their window elapses (Azure enforces
 the schedule the controller renders) or when their alert rule disappears
 upstream for the retirement grace period — the controller's retirement
 sequence removes the catalog entry and the suppression declared on it
-together. To disable the
-feature per environment, empty the `fleet` chart's `alertSuppression.scopes`
-(the controller becomes a no-op); rendered rules can then be deleted manually
-by removing the `aroHCPPurpose: alert-suppression-controller`-tagged alert
-processing rules in the dedicated APR resource group.
+together after deleting their rendered APRs.

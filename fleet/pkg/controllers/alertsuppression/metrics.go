@@ -84,13 +84,17 @@ var (
 		[]string{"scope", "alert_rule", "jira"},
 	)
 
-	// actualRules tracks rendered rule resources present in the suppression
-	// mechanism, against mechanism-specific caps (1000 alert processing rules
-	// per subscription for the APR mechanism).
+	// actualRules tracks the controller-owned rule resources present in the
+	// suppression mechanism — every owned alert processing rule in the
+	// dedicated resource group, whether converged, pending deletion, or
+	// orphaned — against mechanism-specific caps (1000 active alert
+	// processing rules per subscription for the APR mechanism). Rules the
+	// controller does not own also count against the Azure cap but are not
+	// included.
 	actualRules = promauto.With(legacyregistry.Registerer()).NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "alertsuppression_actual_rules",
-			Help: "Rendered suppression rule resources present in the suppression mechanism.",
+			Help: "Controller-owned suppression rule resources present in the suppression mechanism.",
 		},
 		[]string{"mechanism", "subscription"},
 	)
@@ -319,6 +323,9 @@ func classifyAPIRequest(req *http.Request) (api, operation string) {
 func errorClass(err error) string {
 	if err == nil {
 		return ""
+	}
+	if errors.Is(err, errRecoveredPanic) {
+		return "panic"
 	}
 	var respErr *azcore.ResponseError
 	if errors.As(err, &respErr) {

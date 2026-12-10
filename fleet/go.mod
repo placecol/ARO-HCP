@@ -8,7 +8,7 @@ replace github.com/Azure/ARO-HCP/mgmt-agent => ../mgmt-agent
 
 require (
 	github.com/Azure/ARO-HCP/arohcp-cosmos-client v0.0.0-00010101000000-000000000000
-	github.com/Azure/ARO-HCP/internal v0.0.0-20261201220041-91e2a84533d7
+	github.com/Azure/ARO-HCP/internal v0.0.0-00010101000000-000000000000
 	github.com/Azure/ARO-HCP/mgmt-agent v0.0.0-20260815230206-e4d13e8c96ca
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.23.3
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0

@@ -269,6 +269,20 @@ func TestAPRMatchesDesired(t *testing.T) {
 		require.True(t, APRMatchesDesired(actual, desired))
 	})
 
+	t.Run("scopes echoed in a different casing still match", func(t *testing.T) {
+		t.Parallel()
+		actual := render()
+		actual.Properties.Scopes = []*string{to.Ptr(strings.ToLower(testAMWResourceID))}
+		require.True(t, APRMatchesDesired(actual, desired))
+	})
+
+	t.Run("a different scope does not match", func(t *testing.T) {
+		t.Parallel()
+		actual := render()
+		actual.Properties.Scopes = []*string{to.Ptr(testAMWResourceID + "-other")}
+		require.False(t, APRMatchesDesired(actual, desired))
+	})
+
 	t.Run("disabled rule does not match", func(t *testing.T) {
 		t.Parallel()
 		actual := render()

@@ -52,7 +52,9 @@ func newTestDB(t *testing.T, withCatalogEntry bool) *fleetcosmosstoragetesting.M
 	var resources []any
 	if withCatalogEntry {
 		for _, alertRuleName := range []string{testAlertRule, testAlertRuleNoSeparator, testAlertRuleMultiSegment} {
-			resources = append(resources, fleetcosmosstorage.NewAlertRuleCatalogEntry(testScope, alertRuleName))
+			entry, err := fleetcosmosstorage.NewAlertRuleCatalogEntry(testScope, alertRuleName)
+			require.NoError(t, err)
+			resources = append(resources, entry)
 		}
 	}
 	mockDB, err := fleetcosmosstoragetesting.NewMockFleetDBClientWithResources(ctx, resources)
@@ -219,7 +221,20 @@ func TestAlertRulePutHandler(t *testing.T) {
 			}(),
 			withCatalogEntry: true,
 			expectedCloud:    coreapi.CloudErrorCodeInvalidRequestContent,
-			expectedError:    "must not be before",
+			expectedError:    "must be after",
+		},
+		{
+			scope:         testScope,
+			alertRuleName: testAlertRule,
+			name:          "reject zero-length window",
+			body: func() *AlertRulePutRequest {
+				body := validPutBody()
+				body.Suppression.Start = body.Suppression.End
+				return &body
+			}(),
+			withCatalogEntry: true,
+			expectedCloud:    coreapi.CloudErrorCodeInvalidRequestContent,
+			expectedError:    "must be after",
 		},
 		{
 			scope:         testScope,
@@ -371,9 +386,10 @@ func TestAlertRulePutHandlerBumpsGeneration(t *testing.T) {
 	updated.Generation = 7
 	updated.Status.ObservedGeneration = 7
 	updated.Status.Conditions = []metav1.Condition{{
-		Type:   fleetapi.ConditionTypeAlertSuppressionRendered,
-		Status: metav1.ConditionTrue,
-		Reason: "Rendered",
+		Type:               fleetapi.ConditionTypeAlertSuppressionRendered,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Rendered",
+		ObservedGeneration: 7,
 	}}
 	_, err := mockDB.AlertRuleCatalogEntries(testScope).Replace(utils.ContextWithLogger(t.Context(), testr.New(t)), updated, nil)
 	require.NoError(t, err)
@@ -389,6 +405,12 @@ func TestAlertRulePutHandlerBumpsGeneration(t *testing.T) {
 	req = req.WithContext(utils.ContextWithLogger(t.Context(), testr.New(t)))
 	require.NoError(t, handler.ServeHTTP(recorder, req))
 	require.Equal(t, http.StatusOK, recorder.Code)
+
+	var response AlertRule
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Equal(t, int64(8), response.Generation)
+	require.Len(t, response.Conditions, 1)
+	require.Equal(t, int64(7), response.Conditions[0].ObservedGeneration, "the returned condition is for the previous declaration")
 
 	stored, err := mockDB.AlertRuleCatalogEntries(testScope).Get(utils.ContextWithLogger(t.Context(), testr.New(t)), testAlertRuleDocumentName)
 	require.NoError(t, err)
