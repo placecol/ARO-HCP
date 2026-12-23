@@ -29,7 +29,10 @@ func Register(registry map[string]controllerconfig.ControllerRegistration) {
 				RetireAfter:     ctx.AlertSupRetireAfter,
 				Scopes:          ctx.AlertSupScopes,
 				PromRuleGroupRG: ctx.AlertSupPromRuleGroupRG,
-				AprRG:           ctx.AlertSupAprRG,
+				ICMMode:         ctx.AlertSupICMMode,
+				ICMServiceID:    ctx.AlertSupICMServiceID,
+				ICMBaseURL:      ctx.AlertSupICMBaseURL,
+				ICMAuthToken:    ctx.AlertSupICMAuthToken,
 			}
 			controller, err := NewController(config, ctx.FleetDBClient, ctx.AzureCredential, ctx.AzureClientOptions)
 			if err != nil {

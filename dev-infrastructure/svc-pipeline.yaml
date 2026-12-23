@@ -121,18 +121,6 @@ resourceGroups:
       step: cluster-output
     - resourceGroup: service
       step: subscription-output
-- name: apr
-  resourceGroup: '{{ .aprRG }}'
-  subscription: '{{ .svc.subscription.key }}'
-  steps:
-  - name: fleet-apr-permissions
-    action: ARM
-    template: templates/fleet-apr-permissions.bicep
-    parameters: configurations/fleet-apr-permissions.tmpl.bicepparam
-    deploymentLevel: ResourceGroup
-    dependsOn:
-    - resourceGroup: service
-      step: cluster
 - name: auditLogs
   resourceGroup: '{{ .auditLogsEventHub.rg }}'
   subscription: '{{ .svc.subscription.key }}'

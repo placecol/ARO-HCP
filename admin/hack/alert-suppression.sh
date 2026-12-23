@@ -129,7 +129,7 @@ process_scope() {
       body='{"suppression": null}'
     fi
     curl "${curl_flags[@]}" --data "$body" "${URL}/admin/v1/alertrules/${scope}/${alert}" \
-      | jq '{alertRuleName, generation, suppression, renderedAPRs, conditions}'
+      | jq '{alertRuleName, generation, suppression, renderedRules, conditions}'
   done
 }
 

@@ -17,8 +17,9 @@
 //
 //   - Monitoring Reader on the regional resource group, so the controller
 //     can list the Prometheus rule groups that feed the alert rule catalog.
-//     The write side (alert processing rules) lives in the dedicated
-//     resource group covered by fleet-apr-permissions.bicep.
+//     The write side (ICM suppression rules) needs no Azure grant: the
+//     fleet managed identity carries the ICM suppression rule management
+//     role on the ARO-HCP ICM service.
 
 @description('The name of the Fleet managed identity')
 param fleetMIName string

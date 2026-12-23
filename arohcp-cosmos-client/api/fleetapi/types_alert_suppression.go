@@ -89,15 +89,16 @@ type AlertRuleCatalogEntryStatus struct {
 	// Written by: AlertSuppressionController
 	ObservedGeneration int64 `json:"observedGeneration"`
 
-	// RenderedAPRs is the inventory of alert processing rule names the
-	// controller has rendered for this entry's current suppression. It is
-	// informational: deletions are driven by the controller's Azure listing
-	// of the entry's rules (keyed by their ownership tags), so shards that
-	// were rendered but never recorded are still deleted.
+	// RenderedRules is the inventory of ICM alert suppression rule names
+	// the controller has rendered for this entry's current suppression (one
+	// rule per suppressed alert rule). It is informational: deletions are
+	// driven by the controller's ICM listing of the entry's rules (keyed
+	// by their ownership metadata), so rules that were rendered but never
+	// recorded are still deleted.
 	// Written by: AlertSuppressionController
 	//
 	// +optional
-	RenderedAPRs []string `json:"renderedAPRs,omitempty"`
+	RenderedRules []string `json:"renderedRules,omitempty"`
 
 	// MissingSince is when the controller first observed the alert rule
 	// absent from the region's Prometheus rule groups, or nil while it is
@@ -127,8 +128,8 @@ type AlertRuleCatalogEntryStatus struct {
 // missing upstream past the grace period, which retires the suppression
 // with it).
 type AlertSuppressionSpec struct {
-	// Filters narrows the suppression to alerts whose alert context
-	// contains one of these substrings (e.g. cluster IDs). An empty list
+	// Filters narrows the suppression to alerts whose ICM correlation ID
+	// starts with one of these values (e.g. cluster IDs). An empty list
 	// suppresses every instance of the named alert rule.
 	// Written by: Admin API PUT AlertSuppressionRule
 	//

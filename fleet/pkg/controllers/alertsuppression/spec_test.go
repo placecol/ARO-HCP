@@ -23,9 +23,6 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertprocessingrules/armalertprocessingrules"
-
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
 )
 
@@ -45,7 +42,6 @@ func TestShardFilters(t *testing.T) {
 	tests := []struct {
 		name    string
 		filters []string
-		size    int
 		want    [][]string
 	}{
 		{
@@ -54,24 +50,14 @@ func TestShardFilters(t *testing.T) {
 			want:    nil,
 		},
 		{
-			name:    "fewer than the shard size stays one shard",
+			name:    "one filter per shard",
 			filters: []string{"a", "b"},
-			want:    [][]string{{"a", "b"}},
+			want:    [][]string{{"a"}, {"b"}},
 		},
 		{
-			name:    "exactly the shard size stays one shard",
-			filters: []string{"a", "b", "c", "d", "e"},
-			want:    [][]string{{"a", "b", "c", "d", "e"}},
-		},
-		{
-			name:    "one over the shard size splits into two",
-			filters: []string{"a", "b", "c", "d", "e", "f"},
-			want:    [][]string{{"a", "b", "c", "d", "e"}, {"f"}},
-		},
-		{
-			name:    "many shards preserve order and content",
-			filters: []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"},
-			want:    [][]string{{"1", "2", "3", "4", "5"}, {"6", "7", "8", "9", "10"}, {"11"}},
+			name:    "shards preserve order and content",
+			filters: []string{"1", "2", "3"},
+			want:    [][]string{{"1"}, {"2"}, {"3"}},
 		},
 	}
 	for _, tt := range tests {
@@ -82,49 +68,43 @@ func TestShardFilters(t *testing.T) {
 	}
 }
 
-func TestAPRResourceName(t *testing.T) {
+func TestASRResourceName(t *testing.T) {
 	t.Parallel()
 
-	name := APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0)
+	name := ASRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0)
 
-	// The slug makes the rule recognizable, the hash disambiguates, and the
-	// scope and shard index complete the identity.
-	require.True(t, strings.HasPrefix(name, "kubepodnotready-"), "name %q should start with the alert slug", name)
+	// The prefix marks the rule as controller-owned (ICM has no tags), the
+	// slug makes it recognizable, the hash disambiguates, and the scope and
+	// shard index complete the identity.
+	require.True(t, strings.HasPrefix(name, asrNamePrefix), "name %q should start with the ownership prefix", name)
+	require.True(t, strings.Contains(name, "-kubepodnotready-"), "name %q should contain the alert slug", name)
 	require.True(t, strings.HasSuffix(name, "-hcps-0"), "name %q should end with scope and shard", name)
-	require.Len(t, strings.Split(name, "-"), 4, "name %q should be <slug>-<hash>-<scope>-<shard>", name)
 
 	// Names are deterministic and differ per shard, scope, and rule.
-	require.Equal(t, name, APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0))
-	require.NotEqual(t, name, APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 1))
-	require.NotEqual(t, name, APRResourceName("services", "kubernetes-apps/KubePodNotReady", 0))
-	require.NotEqual(t, name, APRResourceName("hcps", "kubernetes-apps/KubeDeploymentNotReady", 0))
+	require.Equal(t, name, ASRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0))
+	require.NotEqual(t, name, ASRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 1))
+	require.NotEqual(t, name, ASRResourceName("services", "kubernetes-apps/KubePodNotReady", 0))
+	require.NotEqual(t, name, ASRResourceName("hcps", "kubernetes-apps/KubeDeploymentNotReady", 0))
 
 	// The same alert name in two rule groups must not collide.
-	a := APRResourceName("hcps", "group-one/ClusterDown", 0)
-	b := APRResourceName("hcps", "group-two/ClusterDown", 0)
+	a := ASRResourceName("hcps", "group-one/ClusterDown", 0)
+	b := ASRResourceName("hcps", "group-two/ClusterDown", 0)
 	require.NotEqual(t, a, b, "same alert name in different groups must produce distinct rules")
 
 	// Alert rule names with zero or multiple separators are supported; the
 	// slug is the last segment, or the whole name when there is none.
-	require.True(t, strings.HasPrefix(APRResourceName("hcps", "ClusterDown", 0), "clusterdown-"),
+	require.Contains(t, ASRResourceName("hcps", "ClusterDown", 0), "-clusterdown-",
 		"a name without a separator uses the whole name as the slug")
-	require.True(t, strings.HasPrefix(APRResourceName("hcps", "group/one/ClusterDown", 0), "clusterdown-"),
+	require.Contains(t, ASRResourceName("hcps", "group/one/ClusterDown", 0), "-clusterdown-",
 		"a name with multiple separators uses the last segment as the slug")
 	require.NotEqual(t,
-		APRResourceName("hcps", "group/one/ClusterDown", 0),
-		APRResourceName("hcps", "group/two/ClusterDown", 0),
+		ASRResourceName("hcps", "group/one/ClusterDown", 0),
+		ASRResourceName("hcps", "group/two/ClusterDown", 0),
 		"the same last segment under different prefixes must produce distinct rules")
 
-	// Very long alert names stay within the ARM limit.
+	// Very long alert names stay bounded.
 	long := strings.Repeat("A", 300)
-	require.LessOrEqual(t, len(APRResourceName("services", "grp/"+long, 99)), maxAPRNameLength)
-}
-
-func TestFormatScheduleTime(t *testing.T) {
-	t.Parallel()
-
-	in := time.Date(2026, 11, 30, 23, 4, 5, 0, time.FixedZone("PST", -8*3600))
-	require.Equal(t, "2026-12-01T07:04:05", FormatScheduleTime(in), "times are rendered UTC without a timezone suffix")
+	require.LessOrEqual(t, len(ASRResourceName("services", "grp/"+long, 99)), maxASRNameLength)
 }
 
 const (
@@ -132,9 +112,11 @@ const (
 	testAlertRuleName = "kubernetes-apps/KubePodNotReady"
 )
 
+var testOwner = Owner{IDType: icmOwnerIDTypeServiceID, ID: "12345"}
+
 func testSuppression() *fleetapi.AlertSuppressionSpec {
 	return &fleetapi.AlertSuppressionSpec{
-		Filters: []string{"cluster-one", "cluster-two"},
+		Filters: []string{"ocm-cluster-one", "ocm-cluster-two"},
 		Jira:    "ARO-1234",
 		Reason:  "Noisy customer during known-issue investigation",
 		Start:   metav1.Time{Time: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)},
@@ -142,57 +124,65 @@ func testSuppression() *fleetapi.AlertSuppressionSpec {
 	}
 }
 
-func TestRenderAlertProcessingRule(t *testing.T) {
+func TestRenderSuppressionRule(t *testing.T) {
 	t.Parallel()
 
 	suppression := testSuppression()
-	rule := RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID, suppression.Filters, 0)
+	rule := RenderSuppressionRule(testScopeName, testAlertRuleName, suppression, testOwner, suppression.Filters[:1], 0)
 
-	require.Equal(t, "Global", *rule.Location)
-	require.Equal(t, purposeTagValue, *rule.Tags[purposeTagKey])
-	require.Equal(t, "hcps", *rule.Tags[scopeTagKey])
-	require.Equal(t, "kubernetes-apps/KubePodNotReady", *rule.Tags[alertRuleTagKey])
-	require.Equal(t, "ARO-1234", *rule.Tags[jiraTagKey])
-	require.Equal(t, "ARO HCP alert suppression (jira: ARO-1234): Noisy customer during known-issue investigation", *rule.Properties.Description)
-	require.True(t, *rule.Properties.Enabled)
-	require.Equal(t, []*string{to.Ptr(testAMWResourceID)}, rule.Properties.Scopes)
+	require.Equal(t, ASRResourceName(testScopeName, testAlertRuleName, 0), rule.Name)
+	require.Equal(t, testOwner, rule.Owner)
+	require.Equal(t, icmRuleStatusActive, rule.Status)
+	require.Equal(t, icmRulePriority, rule.Priority)
+	require.False(t, rule.MatchRaisingLocation)
+	require.Equal(t, []string{icmTriggerEventAlertIngest}, rule.TriggerEvents)
+	require.Equal(t, icmActionTypeSuppress, rule.ActionType)
+	require.Equal(t, icmSuppressionModeSuppress, rule.Action.SuppressionMode)
 
-	// Conditions: the alert rule, only firing alerts, and the shard's filters.
-	require.Len(t, rule.Properties.Conditions, 3)
-	require.Equal(t, armalertprocessingrules.FieldAlertRuleName, *rule.Properties.Conditions[0].Field)
-	require.Equal(t, armalertprocessingrules.OperatorEquals, *rule.Properties.Conditions[0].Operator)
-	require.Equal(t, []*string{to.Ptr("kubernetes-apps/KubePodNotReady")}, rule.Properties.Conditions[0].Values)
-	require.Equal(t, armalertprocessingrules.FieldMonitorCondition, *rule.Properties.Conditions[1].Field)
-	require.Equal(t, []*string{to.Ptr("Fired")}, rule.Properties.Conditions[1].Values)
-	require.Equal(t, armalertprocessingrules.FieldAlertContext, *rule.Properties.Conditions[2].Field)
-	require.Equal(t, armalertprocessingrules.OperatorContains, *rule.Properties.Conditions[2].Operator)
-	require.Equal(t, []*string{to.Ptr("cluster-one"), to.Ptr("cluster-two")}, rule.Properties.Conditions[2].Values)
+	// The description carries the ownership segment and the human text.
+	require.Equal(t,
+		ownershipDescription(testScopeName, testAlertRuleName, suppression.Jira, suppression.Reason),
+		rule.Description)
+	scope, alertRule, ok := parseOwnership(rule.Description)
+	require.True(t, ok)
+	require.Equal(t, testScopeName, scope)
+	require.Equal(t, testAlertRuleName, alertRule)
 
-	// The window is carried as the rule's own schedule so Azure enforces expiry.
-	require.Equal(t, "2026-11-30T00:00:00", *rule.Properties.Schedule.EffectiveFrom)
-	require.Equal(t, "2026-12-01T00:00:00", *rule.Properties.Schedule.EffectiveUntil)
+	// Conditions: the routing ID gate, and the correlation ID match.
+	require.Len(t, rule.Conditions, 2)
+	require.Equal(t, icmConditionFieldRoutingID, rule.Conditions[0].Field)
+	require.Equal(t, icmConditionOperatorEquals, rule.Conditions[0].Operator)
+	require.Equal(t, icmConditionValueTypeRawString, rule.Conditions[0].ValueType)
+	require.Equal(t, []string{icmRoutingIDTestValue}, rule.Conditions[0].Value,
+		"every rule carries the hardcoded routing ID gate")
+	require.Equal(t, icmConditionFieldCorrelationID, rule.Conditions[1].Field)
+	require.Equal(t, icmConditionOperatorStartsWith, rule.Conditions[1].Operator)
+	require.Equal(t, icmConditionValueTypeRawString, rule.Conditions[1].ValueType)
+	require.Equal(t, []string{testAlertRuleName + "/ocm-cluster-one"}, rule.Conditions[1].Value,
+		"the match value composes the alert rule name with the shard's single filter")
 
-	// The action removes all action groups, which withholds the ICM page.
-	require.Len(t, rule.Properties.Actions, 1)
-	require.IsType(t, &armalertprocessingrules.RemoveAllActionGroups{}, rule.Properties.Actions[0])
+	// The window is carried as the rule's own effective time so ICM
+	// enforces both bounds.
+	require.True(t, rule.StartTime.Equal(time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)))
+	require.True(t, rule.EndTime.Equal(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)))
 }
 
-func TestRenderAlertProcessingRuleWholeAlert(t *testing.T) {
+func TestRenderSuppressionRuleWholeAlert(t *testing.T) {
 	t.Parallel()
 
 	suppression := testSuppression()
 	suppression.Filters = nil
 
-	rule := RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID, nil, 0)
+	rule := RenderSuppressionRule(testScopeName, testAlertRuleName, suppression, testOwner, nil, 0)
 
-	// Whole-alert suppression has no AlertContext condition.
-	require.Len(t, rule.Properties.Conditions, 2)
-	for _, condition := range rule.Properties.Conditions {
-		require.NotEqual(t, armalertprocessingrules.FieldAlertContext, *condition.Field)
-	}
+	// Whole-alert suppression keeps both conditions; the correlation ID
+	// match value is the bare alert rule name, matching every instance of
+	// the rule.
+	require.Len(t, rule.Conditions, 2)
+	require.Equal(t, []string{testAlertRuleName}, rule.Conditions[1].Value)
 }
 
-func TestDesiredAPRRules(t *testing.T) {
+func TestDesiredASRules(t *testing.T) {
 	t.Parallel()
 
 	t.Run("whole alert renders a single rule", func(t *testing.T) {
@@ -200,34 +190,38 @@ func TestDesiredAPRRules(t *testing.T) {
 		suppression := testSuppression()
 		suppression.Filters = nil
 
-		rules := DesiredAPRRules(testScopeName, testAlertRuleName, suppression, testAMWResourceID)
+		rules := DesiredASRules(testScopeName, testAlertRuleName, suppression, testOwner)
 		require.Len(t, rules, 1)
 	})
 
-	t.Run("six filters render two sharded rules", func(t *testing.T) {
+	t.Run("each filter renders its own rule", func(t *testing.T) {
 		t.Parallel()
 		suppression := testSuppression()
 		suppression.Filters = []string{"c1", "c2", "c3", "c4", "c5", "c6"}
 
-		rules := DesiredAPRRules(testScopeName, testAlertRuleName, suppression, testAMWResourceID)
-		require.Len(t, rules, 2, "the 5-value APR condition limit shards six filters across two rules")
+		rules := DesiredASRules(testScopeName, testAlertRuleName, suppression, testOwner)
+		require.Len(t, rules, 6, "the ICM ASR API accepts one value per condition, so six filters shard across six rules")
 
-		shard0 := rules[APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 0)]
-		shard1 := rules[APRResourceName("hcps", "kubernetes-apps/KubePodNotReady", 1)]
-		require.NotNil(t, shard0)
-		require.NotNil(t, shard1)
-		require.Len(t, shard0.Properties.Conditions[2].Values, 5)
-		require.Len(t, shard1.Properties.Conditions[2].Values, 1)
-		require.Equal(t, []*string{to.Ptr("c6")}, shard1.Properties.Conditions[2].Values)
+		for i, filter := range suppression.Filters {
+			rule := rules[ASRResourceName("hcps", "kubernetes-apps/KubePodNotReady", i)]
+			require.NotNil(t, rule)
+			require.Equal(t, []string{testAlertRuleName + "/" + filter}, rule.Conditions[1].Value)
+		}
 	})
 }
 
-func TestAPRConfigHash(t *testing.T) {
+func TestASRConfigHash(t *testing.T) {
 	t.Parallel()
 
 	suppression := testSuppression()
-	render := func(s *fleetapi.AlertSuppressionSpec, filters ...string) armalertprocessingrules.AlertProcessingRule {
-		return RenderAlertProcessingRule(testScopeName, testAlertRuleName, s, testAMWResourceID, filters, 0)
+	render := func(s *fleetapi.AlertSuppressionSpec, filters ...string) SuppressionRule {
+		suppression := s.DeepCopy()
+		suppression.Filters = filters
+		shard := []string(nil)
+		if len(filters) > 0 {
+			shard = filters[:1]
+		}
+		return RenderSuppressionRule(testScopeName, testAlertRuleName, suppression, testOwner, shard, 0)
 	}
 	desired := render(suppression, suppression.Filters...)
 
@@ -240,135 +234,147 @@ func TestAPRConfigHash(t *testing.T) {
 
 	t.Run("a deterministic config hash can be calculated for a rendered rule", func(t *testing.T) {
 		t.Parallel()
-		desiredHash := APRConfigHash(desired)
+		desiredHash := ASRConfigHash(desired)
 		require.NotEmpty(t, desiredHash)
-		require.Equal(t, desiredHash, APRConfigHash(desired))
+		require.Equal(t, desiredHash, ASRConfigHash(desired))
 	})
 
-	t.Run("a round-tripped rule has the same hash, unaffected by server fields", func(t *testing.T) {
+	t.Run("a server-populated ID does not change the hash", func(t *testing.T) {
 		t.Parallel()
 		actual := render(suppression, suppression.Filters...)
-		actual.ID = to.Ptr("/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test-rg/providers/Microsoft.AlertsManagement/actionRules/whatever")
-		actual.Type = to.Ptr("Microsoft.AlertsManagement/actionRules")
-		actual.SystemData = &armalertprocessingrules.SystemData{
-			CreatedAt: to.Ptr(time.Now()),
-		}
-		actual.Tags["someOtherTag"] = to.Ptr("not ours")
-		require.Equal(t, APRConfigHash(desired), APRConfigHash(actual))
+		actual.ID = "4242"
+		require.Equal(t, ASRConfigHash(desired), ASRConfigHash(actual))
 	})
 
 	t.Run("reordered filter values change the hash", func(t *testing.T) {
 		t.Parallel()
-		reordered := render(suppression, "cluster-two", "cluster-one")
-		require.NotEqual(t, APRConfigHash(desired), APRConfigHash(reordered))
+		reordered := render(suppression, "ocm-cluster-two", "ocm-cluster-one")
+		require.NotEqual(t, ASRConfigHash(desired), ASRConfigHash(reordered))
 	})
 
-	t.Run("a changed schedule changes the hash", func(t *testing.T) {
+	t.Run("a changed window changes the hash", func(t *testing.T) {
 		t.Parallel()
 		changed := render(mutated(func(s *fleetapi.AlertSuppressionSpec) {
 			s.End = metav1.Time{Time: s.End.Add(24 * time.Hour)}
 		}), suppression.Filters...)
-		require.NotEqual(t, APRConfigHash(desired), APRConfigHash(changed))
+		require.NotEqual(t, ASRConfigHash(desired), ASRConfigHash(changed))
 	})
 
 	t.Run("changed filters change the hash", func(t *testing.T) {
 		t.Parallel()
-		changed := render(suppression, "cluster-one")
-		require.NotEqual(t, APRConfigHash(desired), APRConfigHash(changed))
+		changed := render(suppression, "ocm-cluster-two")
+		require.NotEqual(t, ASRConfigHash(desired), ASRConfigHash(changed))
 	})
 
-	t.Run("a different scope (AMW) changes the hash", func(t *testing.T) {
+	t.Run("a different owner changes the hash", func(t *testing.T) {
 		t.Parallel()
-		changed := RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID+"-other", suppression.Filters, 0)
-		require.NotEqual(t, APRConfigHash(desired), APRConfigHash(changed))
+		changed := RenderSuppressionRule(testScopeName, testAlertRuleName, suppression, Owner{IDType: icmOwnerIDTypeServiceID, ID: "99999"}, suppression.Filters[:1], 0)
+		require.NotEqual(t, ASRConfigHash(desired), ASRConfigHash(changed))
 	})
 
 	t.Run("a changed jira or reason changes the hash", func(t *testing.T) {
 		t.Parallel()
 		changedJira := render(mutated(func(s *fleetapi.AlertSuppressionSpec) { s.Jira = "ARO-9999" }), suppression.Filters...)
 		changedReason := render(mutated(func(s *fleetapi.AlertSuppressionSpec) { s.Reason = "different reason" }), suppression.Filters...)
-		require.NotEqual(t, APRConfigHash(desired), APRConfigHash(changedJira))
-		require.NotEqual(t, APRConfigHash(desired), APRConfigHash(changedReason))
-	})
-
-	t.Run("a rule without properties has an empty hash", func(t *testing.T) {
-		t.Parallel()
-		require.Empty(t, APRConfigHash(armalertprocessingrules.AlertProcessingRule{}))
-	})
-
-	t.Run("a rule with properties but no tags hashes independently of them", func(t *testing.T) {
-		t.Parallel()
-		// Drift detection no longer depends on any tag being present.
-		untagged := render(suppression, suppression.Filters...)
-		untagged.Tags = nil
-		require.Equal(t, APRConfigHash(desired), APRConfigHash(untagged))
+		require.NotEqual(t, ASRConfigHash(desired), ASRConfigHash(changedJira))
+		require.NotEqual(t, ASRConfigHash(desired), ASRConfigHash(changedReason))
 	})
 }
 
-// TestAPRConfigHashCoversEveryRenderedProperty ensures that every property
+// TestASRConfigHashCoversEveryRenderedProperty ensures that every property
 // that should impact the config hash does change the hash.
-func TestAPRConfigHashCoversEveryRenderedProperty(t *testing.T) {
+func TestASRConfigHashCoversEveryRenderedProperty(t *testing.T) {
 	t.Parallel()
 
 	suppression := testSuppression()
 
-	mutations := map[string]func(p *armalertprocessingrules.AlertProcessingRuleProperties){
-		"enabled":     func(p *armalertprocessingrules.AlertProcessingRuleProperties) { p.Enabled = to.Ptr(false) },
-		"description": func(p *armalertprocessingrules.AlertProcessingRuleProperties) { p.Description = to.Ptr("changed") },
-		"scopes": func(p *armalertprocessingrules.AlertProcessingRuleProperties) {
-			p.Scopes = []*string{to.Ptr(testAMWResourceID + "-other")}
+	mutations := map[string]func(rule *SuppressionRule){
+		"matchRaisingLocation": func(rule *SuppressionRule) { rule.MatchRaisingLocation = true },
+		"startTime":            func(rule *SuppressionRule) { rule.StartTime = rule.StartTime.Add(time.Hour) },
+		"endTime":              func(rule *SuppressionRule) { rule.EndTime = rule.EndTime.Add(time.Hour) },
+		"name":                 func(rule *SuppressionRule) { rule.Name = "changed" },
+		"description":          func(rule *SuppressionRule) { rule.Description = "changed" },
+		"owner":                func(rule *SuppressionRule) { rule.Owner = Owner{IDType: icmOwnerIDTypeServiceID, ID: "99999"} },
+		"status":               func(rule *SuppressionRule) { rule.Status = "Disabled" },
+		"priority":             func(rule *SuppressionRule) { rule.Priority++ },
+		"triggerEvents":        func(rule *SuppressionRule) { rule.TriggerEvents = nil },
+		"condition field":      func(rule *SuppressionRule) { rule.Conditions[0].Field = "incident.Environment" },
+		"condition operator":   func(rule *SuppressionRule) { rule.Conditions[0].Operator = "NotEquals" },
+		"condition value":      func(rule *SuppressionRule) { rule.Conditions[0].Value = []string{"other-rule"} },
+		"condition valueType":  func(rule *SuppressionRule) { rule.Conditions[0].ValueType = "raw.Number" },
+		"condition removed":    func(rule *SuppressionRule) { rule.Conditions = rule.Conditions[1:] },
+		"filter value": func(rule *SuppressionRule) {
+			rule.Conditions[1].Value = []string{testAlertRuleName + "/ocm-cluster-nine"}
 		},
-		"condition field": func(p *armalertprocessingrules.AlertProcessingRuleProperties) {
-			p.Conditions[0].Field = to.Ptr(armalertprocessingrules.FieldAlertRuleID)
-		},
-		"condition operator": func(p *armalertprocessingrules.AlertProcessingRuleProperties) {
-			p.Conditions[0].Operator = to.Ptr(armalertprocessingrules.OperatorContains)
-		},
-		"condition value": func(p *armalertprocessingrules.AlertProcessingRuleProperties) {
-			p.Conditions[0].Values = []*string{to.Ptr("other-rule")}
-		},
-		"condition removed": func(p *armalertprocessingrules.AlertProcessingRuleProperties) { p.Conditions = p.Conditions[1:] },
-		"alert context value": func(p *armalertprocessingrules.AlertProcessingRuleProperties) {
-			p.Conditions[2].Values = []*string{to.Ptr("cluster-nine")}
-		},
-		"action": func(p *armalertprocessingrules.AlertProcessingRuleProperties) {
-			p.Actions = []armalertprocessingrules.ActionClassification{&armalertprocessingrules.AddActionGroups{}}
-		},
-		"effective from": func(p *armalertprocessingrules.AlertProcessingRuleProperties) {
-			p.Schedule.EffectiveFrom = to.Ptr("2001-01-01T00:00:00")
-		},
-		"effective until": func(p *armalertprocessingrules.AlertProcessingRuleProperties) {
-			p.Schedule.EffectiveUntil = to.Ptr("2001-01-01T00:00:00")
-		},
-		"schedule removed": func(p *armalertprocessingrules.AlertProcessingRuleProperties) { p.Schedule = nil },
+		"filter operator": func(rule *SuppressionRule) { rule.Conditions[1].Operator = icmConditionOperatorEquals },
+		"actionType":      func(rule *SuppressionRule) { rule.ActionType = "changed" },
+		"suppressionMode": func(rule *SuppressionRule) { rule.Action.SuppressionMode = "DoNotSuppress" },
 	}
 	for name, mutate := range mutations {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			// Fresh renders per subtest: the rule contains pointers and
-			// slices, so copies of the struct share state.
-			base := RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID, suppression.Filters, 0)
-			mutatedRule := RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID, suppression.Filters, 0)
-			mutate(mutatedRule.Properties)
-			require.NotEqual(t, APRConfigHash(base), APRConfigHash(mutatedRule),
-				"mutating %q did not change the hash; APRConfigHash is missing it", name)
+			base := RenderSuppressionRule(testScopeName, testAlertRuleName, suppression, testOwner, suppression.Filters[:1], 0)
+			mutatedRule := RenderSuppressionRule(testScopeName, testAlertRuleName, suppression, testOwner, suppression.Filters[:1], 0)
+			mutate(&mutatedRule)
+			require.NotEqual(t, ASRConfigHash(base), ASRConfigHash(mutatedRule),
+				"mutating %q did not change the hash; ASRConfigHash is missing it", name)
 		})
 	}
 }
 
-func TestIsOwnedAPR(t *testing.T) {
+func TestIsOwnedASR(t *testing.T) {
 	t.Parallel()
 
 	suppression := testSuppression()
-	owned := RenderAlertProcessingRule(testScopeName, testAlertRuleName, suppression, testAMWResourceID, nil, 0)
-	require.True(t, IsOwnedAPR(owned))
+	owned := RenderSuppressionRule(testScopeName, testAlertRuleName, suppression, testOwner, nil, 0)
+	require.True(t, IsOwnedASR(owned))
 
-	legacy := armalertprocessingrules.AlertProcessingRule{
-		Tags: map[string]*string{purposeTagKey: to.Ptr("alert-processing-rule")},
+	require.False(t, IsOwnedASR(SuppressionRule{Name: "someone-elses-rule"}), "rules without the controller's name prefix are not adopted")
+	require.False(t, IsOwnedASR(SuppressionRule{}), "empty rules are not adopted")
+}
+
+func TestParseOwnership(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a rendered description round-trips", func(t *testing.T) {
+		t.Parallel()
+		suppression := testSuppression()
+		rule := RenderSuppressionRule(testScopeName, testAlertRuleName, suppression, testOwner, nil, 0)
+		scope, alertRule, ok := parseOwnership(rule.Description)
+		require.True(t, ok)
+		require.Equal(t, testScopeName, scope)
+		require.Equal(t, testAlertRuleName, alertRule)
+	})
+
+	t.Run("foreign descriptions are rejected", func(t *testing.T) {
+		t.Parallel()
+		for _, description := range []string{
+			"",
+			"someone else's rule",
+			ownershipPrefix,
+			ownershipPrefix + "hcps",
+			ownershipPrefix + "hcps:alertRule=",
+		} {
+			_, _, ok := parseOwnership(description)
+			require.False(t, ok, "description %q must not parse as owned", description)
+		}
+	})
+}
+
+func TestValidateSuppressionWindow(t *testing.T) {
+	t.Parallel()
+
+	spec := &fleetapi.AlertSuppressionSpec{
+		Start: metav1.Time{Time: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)},
+		End:   metav1.Time{Time: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)},
 	}
-	require.False(t, IsOwnedAPR(legacy), "the legacy direct-ARM admin route's rules are not adopted")
+	require.False(t, ValidateSuppressionWindow(spec), "a zero-length window is shorter than the ICM minimum")
 
-	require.False(t, IsOwnedAPR(armalertprocessingrules.AlertProcessingRule{}), "untagged rules are not adopted")
+	spec.End = metav1.Time{Time: spec.Start.Add(minSuppressionWindow)}
+	require.True(t, ValidateSuppressionWindow(spec), "a five-minute window satisfies the ICM minimum")
+
+	spec.End = metav1.Time{Time: spec.Start.Add(minSuppressionWindow - time.Second)}
+	require.False(t, ValidateSuppressionWindow(spec), "just under five minutes is rejected")
 }
 
 func TestDocumentNameHash(t *testing.T) {

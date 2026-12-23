@@ -71,7 +71,6 @@ var (
 		},
 		[]string{"mechanism", "subscription"},
 	)
-
 	catalogRules = promauto.With(legacyregistry.Registerer()).NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "alertsuppression_catalog_rules",
@@ -111,7 +110,7 @@ var (
 	apiRequestsTotal = promauto.With(legacyregistry.Registerer()).NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "alertsuppression_api_requests_total",
-			Help: "Total number of Azure API request attempts issued by the alert suppression controller, by HTTP status code.",
+			Help: "Total number of suppression API request attempts issued by the alert suppression controller, by HTTP status code.",
 		},
 		[]string{"api", "operation", "status_code"},
 	)
@@ -171,12 +170,18 @@ func withAPIRequestPolicy(clientOptions *policy.ClientOptions) *azcorearm.Client
 	return &options
 }
 
-// getResourceType extracts the resource type from an ARM resource url.
+// getResourceType extracts the API segment from a request URL: the ARM
+// resource type for Azure requests, the ICM route segment for ICM
+// requests, or "other".
 func getResourceType(req *http.Request) string {
 	resourceType := "other"
 
-	// /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.AlertsManagement/<type>[/{name}]
 	segments := strings.Split(strings.Trim(req.URL.Path, "/"), "/")
+	if segments[0] == "v3suppressionrules" {
+		return "v3suppressionrules"
+	}
+
+	// /subscriptions/{sub}/resourceGroups/{rg}/providers/Microsoft.AlertsManagement/<type>[/{name}]
 	for i := len(segments) - 2; i >= 0; i-- {
 		if strings.EqualFold(segments[i], "microsoft.alertsmanagement") {
 			resourceType = strings.ToLower(segments[i+1])
@@ -192,6 +197,10 @@ func errorClass(err error) string {
 	}
 	if errors.Is(err, errRecoveredPanic) {
 		return "panic"
+	}
+	var icmErr *icmAPIError
+	if errors.As(err, &icmErr) {
+		return strconv.Itoa(icmErr.statusCode)
 	}
 	var respErr *azcore.ResponseError
 	if errors.As(err, &respErr) {

@@ -74,7 +74,10 @@ type Manager struct {
 	AlertSupRetireAfter     time.Duration
 	AlertSupScopes          map[string]string
 	AlertSupPromRuleGroupRG string
-	AlertSupAprRG           string
+	AlertSupICMMode         string
+	AlertSupICMServiceID    string
+	AlertSupICMBaseURL      string
+	AlertSupICMAuthToken    string
 }
 
 // Run starts the fleet controller manager. It serves /healthz, /startupz and /metrics,

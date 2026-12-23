@@ -17,6 +17,7 @@ package alertsuppression
 import (
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/metrics/legacyregistry"
 
+	azfake "github.com/Azure/azure-sdk-for-go/sdk/azcore/fake"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 
@@ -140,6 +142,11 @@ func TestGetResourceType(t *testing.T) {
 			want: "prometheusrulegroups",
 		},
 		{
+			name: "ICM suppression rules route",
+			path: "/v3suppressionrules/service/30857",
+			want: "v3suppressionrules",
+		},
+		{
 			name: "prometheus rule groups collection",
 			path: subscription + "/resourceGroups/test-rg/providers/Microsoft.AlertsManagement/prometheusRuleGroups",
 			want: "prometheusrulegroups",
@@ -202,9 +209,8 @@ func TestWithAPIRequestPolicyCopiesOptions(t *testing.T) {
 // with these delta assertions.
 func TestAPIRequestPolicyRecordsStatusCodes(t *testing.T) {
 	ctx := t.Context()
-	// api is the lowercased ARM resource type; operation is the HTTP method.
-	counter := func(method, statusCode string) float64 {
-		return promtestutil.ToFloat64(apiRequestsTotal.WithLabelValues("actionrules", method, statusCode))
+	counter := func(api, method, statusCode string) float64 {
+		return promtestutil.ToFloat64(apiRequestsTotal.WithLabelValues(api, method, statusCode))
 	}
 
 	const ruleURL = "https://management.azure.com/subscriptions/" + testSubscription +
@@ -222,43 +228,56 @@ func TestAPIRequestPolicyRecordsStatusCodes(t *testing.T) {
 	// A 404 response is recorded with its status code. (The fake server
 	// transport cannot produce this: its error responders bypass HTTP, so
 	// the 404 path is exercised through a raw pipeline.)
-	before := counter(http.MethodGet, "404")
+	before := counter("actionrules", http.MethodGet, "404")
 	req, err := runtime.NewRequest(ctx, http.MethodGet, ruleURL)
 	require.NoError(t, err)
 	resp, err := newPipeline(statusCodeTransport{http.StatusNotFound}).Do(req)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNotFound, resp.StatusCode)
-	require.Equal(t, before+1, counter(http.MethodGet, "404"))
+	require.Equal(t, before+1, counter("actionrules", http.MethodGet, "404"))
 
 	// An attempt that fails without an HTTP response is no_response.
-	before = counter(http.MethodPut, "no_response")
+	before = counter("actionrules", http.MethodPut, "no_response")
 	req, err = runtime.NewRequest(ctx, http.MethodPut, ruleURL)
 	require.NoError(t, err)
 	_, err = newPipeline(errorTransport{}).Do(req)
 	require.Error(t, err)
-	require.Equal(t, before+1, counter(http.MethodPut, "no_response"))
+	require.Equal(t, before+1, counter("actionrules", http.MethodPut, "no_response"))
 
-	// The SDK client records every wrapper operation, status codes
+	// The ICM client records every request attempt, status codes
 	// included, without any telemetry at the call sites.
-	apr := newFakeAPRServer()
-	client := apr.newAPRClient(t)
-
-	rule := RenderAlertProcessingRule(testScope, testAlertRule, suppressionSpec(t, nil), testAMWResourceID, nil, 0)
-
-	before = counter(http.MethodPut, "200")
-	_, err = client.createOrUpdate(ctx, testResourceGrp, rule)
+	icmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_, _ = w.Write([]byte(`[]`))
+		case http.MethodPost:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Id":"1"}`))
+		case http.MethodDelete:
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(icmServer.Close)
+	icmClient, err := newICMASRClient(icmServer.URL, "12345", "", &azfake.TokenCredential{}, nil)
 	require.NoError(t, err)
-	require.Equal(t, before+1, counter(http.MethodPut, "200"))
 
-	before = counter(http.MethodDelete, "200")
-	err = client.delete(ctx, testResourceGrp, *rule.Name)
-	require.NoError(t, err)
-	require.Equal(t, before+1, counter(http.MethodDelete, "200"))
+	rule := RenderSuppressionRule(testScope, testAlertRule, suppressionSpec(t, nil), testOwner, nil, 0)
 
-	before = counter(http.MethodGet, "200")
-	_, err = client.listByResourceGroup(ctx, testResourceGrp)
+	before = counter("v3suppressionrules", http.MethodPost, "200")
+	_, err = icmClient.create(ctx, rule)
 	require.NoError(t, err)
-	require.Equal(t, before+1, counter(http.MethodGet, "200"))
+	require.Equal(t, before+1, counter("v3suppressionrules", http.MethodPost, "200"))
+
+	before = counter("v3suppressionrules", http.MethodDelete, "200")
+	require.NoError(t, icmClient.delete(ctx, "1"))
+	require.Equal(t, before+1, counter("v3suppressionrules", http.MethodDelete, "200"))
+
+	before = counter("v3suppressionrules", http.MethodGet, "200")
+	_, err = icmClient.listByService(ctx)
+	require.NoError(t, err)
+	require.Equal(t, before+1, counter("v3suppressionrules", http.MethodGet, "200"))
 
 	// The policy's samples are exposed through the controller registry.
 	count, err := promtestutil.GatherAndCount(legacyregistry.DefaultGatherer, "alertsuppression_api_requests_total")

@@ -239,6 +239,19 @@ func TestAlertRulePutHandler(t *testing.T) {
 		{
 			scope:         testScope,
 			alertRuleName: testAlertRule,
+			name:          "reject windows shorter than the ICM minimum",
+			body: func() *AlertRulePutRequest {
+				body := validPutBody()
+				body.Suppression.Start = body.Suppression.End.Add(-3 * time.Minute)
+				return &body
+			}(),
+			withCatalogEntry: true,
+			expectedCloud:    coreapi.CloudErrorCodeInvalidRequestContent,
+			expectedError:    "at least 5m",
+		},
+		{
+			scope:         testScope,
+			alertRuleName: testAlertRule,
 			name:          "reject empty filters",
 			body: func() *AlertRulePutRequest {
 				body := validPutBody()
@@ -495,7 +508,7 @@ func TestAlertRuleGetHandler(t *testing.T) {
 		require.Nil(t, rule.MissingSince, "a rule present upstream carries no missingSince")
 	})
 
-	t.Run("rendered suppression exposes its alert processing rules", func(t *testing.T) {
+	t.Run("rendered suppression exposes its rendered rules", func(t *testing.T) {
 		t.Parallel()
 		mockDB := newTestDB(t, true)
 		handler := NewAlertRuleGetHandler(mockDB)
@@ -503,7 +516,7 @@ func TestAlertRuleGetHandler(t *testing.T) {
 
 		// Simulate the controller having rendered the suppression.
 		rendered := existing.DeepCopy()
-		rendered.Status.RenderedAPRs = []string{"kubepodnotready-ba5dca5f-hcps-0", "kubepodnotready-ba5dca5f-hcps-1"}
+		rendered.Status.RenderedRules = []string{"arohcp-fas-kubepodnotready-ba5dca5f-hcps-0", "arohcp-fas-kubepodnotready-ba5dca5f-hcps-1"}
 		rendered.Status.Conditions = []metav1.Condition{{
 			Type:   fleetapi.ConditionTypeAlertSuppressionRendered,
 			Status: metav1.ConditionTrue,
@@ -523,7 +536,7 @@ func TestAlertRuleGetHandler(t *testing.T) {
 
 		var rule AlertRule
 		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &rule))
-		require.Equal(t, rendered.Status.RenderedAPRs, rule.RenderedAPRs, "the response carries the rendered alert processing rule names")
+		require.Equal(t, rendered.Status.RenderedRules, rule.RenderedRules, "the response carries the rendered suppression rule names")
 		require.Len(t, rule.Conditions, 1, "the response carries the render condition")
 	})
 

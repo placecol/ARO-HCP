@@ -1144,26 +1144,26 @@ resource fleet 'Microsoft.AlertsManagement/prometheusRuleGroups@2023-03-01' = {
           for g in actionGroups: {
             actionGroupId: g
             actionProperties: {
-              'IcM.Title': '[AlertSuppressionRuleCountNearCap] #$.labels.cluster#: #$.annotations.title#'
+              'IcM.Title': '[AlertSuppressionRuleCountHigh] #$.labels.cluster#: #$.annotations.title#'
               'IcM.CorrelationId': '#$.annotations.correlationId#'
             }
           }
         ]
-        alert: 'AlertSuppressionRuleCountNearCap'
+        alert: 'AlertSuppressionRuleCountHigh'
         enabled: true
         labels: {
           component: 'fleet'
           severity: 'warning'
         }
         annotations: {
-          correlationId: 'AlertSuppressionRuleCountNearCap/{{ $labels.cluster }}/{{ $labels.subscription }}'
-          description: 'Rendered alert processing rules in subscription {{ $labels.subscription }} are near the 1000-per-subscription cap; new suppressions will begin to fail.'
-          info: 'Rendered alert processing rules in subscription {{ $labels.subscription }} are near the 1000-per-subscription cap; new suppressions will begin to fail.'
+          correlationId: 'AlertSuppressionRuleCountHigh/{{ $labels.cluster }}/{{ $labels.subscription }}'
+          description: 'Rendered ICM suppression rules in subscription {{ $labels.subscription }} are abnormally high; check for unintended suppression declarations.'
+          info: 'Rendered ICM suppression rules in subscription {{ $labels.subscription }} are abnormally high; check for unintended suppression declarations.'
           runbook_url: 'TBD'
-          summary: 'Alert suppression rule count near the cap in subscription {{ $labels.subscription }}'
-          title: 'Alert suppression rule count near the cap in subscription {{ $labels.subscription }}'
+          summary: 'Alert suppression rule count is abnormally high in subscription {{ $labels.subscription }}'
+          title: 'Alert suppression rule count is abnormally high in subscription {{ $labels.subscription }}'
         }
-        expression: 'max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"}) > 800'
+        expression: 'max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="icm-asr"}) > 800'
         for: 'PT10M'
         severity: severityCeiling > 0 ? max(3, severityCeiling) : 3
       }

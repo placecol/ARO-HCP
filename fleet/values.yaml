@@ -39,7 +39,9 @@ alertSuppression:
   svcAzureMonitorWorkspaceId: "__svcAzureMonitorWorkspaceId__"
   hcpAzureMonitorWorkspaceId: "__hcpAzureMonitorWorkspaceId__"
   ruleGroupsResourceGroup: "{{ .regionRG }}"
-  aprResourceGroup: "{{ .aprRG }}"
+  icmMode: "{{ .fleet.alertSuppression.icmMode }}"
+  icmServiceId: "{{ .fleet.alertSuppression.icmServiceId }}"
+  icmBaseUrl: "{{ .fleet.alertSuppression.icmBaseUrl }}"
 azureRegionAvailabilityZoneCount: {{ .azureRegionAvailabilityZoneCount }}
 nodePoolPlanning:
   profile: '{{ .fleet.nodePoolPlanning.profile }}'

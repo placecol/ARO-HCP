@@ -16,15 +16,15 @@
 // leader-elected controller in the fleet controller-manager that renders
 // operator-declared alert suppression desired state (the Suppression member
 // of AlertRuleCatalogEntry documents in the regional CosmosDB, written by
-// the Admin API) into actual state — Azure alert processing rules that
-// remove action groups for matching alerts, so ICM notifications are
-// withheld while the underlying alerts keep firing and stay visible in
+// the Admin API) into actual state — ICM alert suppression rules that
+// suppress matching alerts at ingestion, so ICM incidents are never
+// created while the underlying alerts keep firing and stay visible in
 // Azure Monitor.
 //
 // Every poll interval the controller runs one reconcile pass on a single
 // worker. The pass lists three things — the region's Prometheus rule
-// groups, each scope's alert rule catalog, and the rendered alert
-// processing rules — and converges by comparing them in memory, writing
+// groups, each scope's alert rule catalog, and the rendered ICM
+// suppression rules — and converges by comparing them in memory, writing
 // only what changed: it catalogs newly listed alert rules, retires the
 // entries of rules missing upstream for longer than the retirement grace
 // period (deleting the rendered actual state first, then the entry with
@@ -35,8 +35,14 @@
 //
 // A suppression is rendered as soon as it is declared, whether or not its
 // window has opened: the rendered rules carry the window as their own
-// schedule, so Azure enforces both bounds and window transitions need no
-// reconcile.
+// effective time, so ICM enforces both bounds and window transitions need
+// no reconcile.
+//
+// In environments where the ICM suppression rule API is unavailable (dev,
+// int, personal), the controller runs against an in-process mock rule
+// store (see icm.go); rule management is exercised identically, only the
+// actual suppression of alerts is absent — which those environments do not
+// produce anyway.
 package alertsuppression
 
 import (
@@ -45,56 +51,70 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertprocessingrules/armalertprocessingrules"
-
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
 )
 
 const (
 	// Mechanism identifies the suppression mechanism the controller renders
 	// into. The mechanism is an implementation detail hidden from operators;
-	// Azure alert processing rules ("apr") is the chosen mechanism.
-	Mechanism = "apr"
+	// the ICM alert suppression rule API ("icm-asr") is the chosen
+	// mechanism.
+	Mechanism = "icm-asr"
 
-	// maxFilterValuesPerCondition is the Azure alert processing rule limit on
-	// the number of OR'd values in a single condition. The desired state's
-	// filter list is unbounded; the controller shards it across multiple
-	// rules (this many filters per rule) so operators are not constrained by
-	// the per-rule limit.
-	maxFilterValuesPerCondition = 5
+	// icmRulePriority orders rule evaluation. Rules are evaluated in
+	// descending priority; ARO-HCP suppressions must win over any default
+	// rules teams manage on the service.
+	icmRulePriority = 500
 
-	// monitorConditionFired restricts suppression to firing alerts so
-	// resolution notifications still flow (allowing ICM tickets to
-	// auto-mitigate).
-	monitorConditionFired = "Fired"
+	// asrNamePrefix marks every rule the controller renders. ICM has no
+	// resource tags, so the prefix is the controller's ownership marker;
+	// the description carries the full per-entry ownership metadata.
+	asrNamePrefix = "arohcp-fas-"
 
-	alertProcessingRuleLocation = "Global"
+	// maxASRNameLength bounds the generated rule names defensively; the
+	// ICM API does not document a limit.
+	maxASRNameLength = 128
 
-	// maxAPRNameLength bounds the generated alert processing rule names.
-	// Azure caps them at 128 characters
-	maxAPRNameLength = 128
+	// maxFilterValuesPerCondition is the number of OR'd values a single
+	// ICM rule condition accepts. The ICM ASR API supports only one value
+	// per condition, so the controller shards a suppression's filter list
+	// across multiple rules — one rule per filter value.
+	maxFilterValuesPerCondition = 1
 
-	// scheduleTimeFormat is the ISO-8601 date-time format (no timezone
-	// suffix) the alert processing rule schedule accepts. Times are UTC.
-	scheduleTimeFormat = "2006-01-02T15:04:05"
+	// ownershipPrefix prefixes the machine-readable ownership segment of
+	// every rendered rule's description:
+	//
+	//	arohcp:alertsuppression:scope=<scope>:alertRule=<alertRuleName> | <human text>
+	//
+	// Prometheus alert and rule group names cannot contain "|" or
+	// newlines, so the first " | " separator reliably terminates the
+	// segment.
+	ownershipPrefix = "arohcp:alertsuppression:scope="
+
+	// minSuppressionWindow is the ICM API's minimum rule duration: the end
+	// time must be at least five minutes after the start time.
+	minSuppressionWindow = 5 * time.Minute
 )
 
-// Tags carried by every alert processing rule the controller renders.
-const (
-	purposeTagKey   = "aroHCPPurpose"
-	purposeTagValue = "fleet-alertsuppression-controller"
-	scopeTagKey     = "fleet-alertsuppression-scope"
-	alertRuleTagKey = "fleet-alertsuppression-alertRuleName"
-	jiraTagKey      = "fleet-alertsuppression-jira"
-)
-
+// WindowEnded reports whether the suppression window has elapsed.
 func WindowEnded(now, end time.Time) bool {
 	return !now.Before(end)
 }
 
+// ASRResourceName computes the deterministic name of the shard'th ICM
+// suppression rule rendered for a (scope, alertRuleName) pair:
+//
+//	arohcp-fas-<kubepodnotready>-<a1b2c3d4>-<hcps>-<0>
+func ASRResourceName(scope, alertRuleName string, shard int) string {
+	// The slug is the last "/"-separated segment of the alert rule name, or
+	// the whole name when it contains no separator.
+	alert := alertRuleName[strings.LastIndex(alertRuleName, "/")+1:]
+	slug := truncate(strings.ToLower(alert), maxASRNameLength-32-len(asrNamePrefix))
+	return fmt.Sprintf("%s%s-%s-%s-%d", asrNamePrefix, slug, documentNameHash(scope, alertRuleName), truncate(strings.ToLower(scope), 12), shard)
+}
+
 // ShardFilters shards values into groups of at most
-// maxFilterValuesPerCondition elements.
+// maxFilterValuesPerCondition elements (one value per ICM condition).
 func ShardFilters(filters []string) [][]string {
 	if len(filters) == 0 {
 		return nil
@@ -111,144 +131,144 @@ func ShardFilters(filters []string) [][]string {
 	return shards
 }
 
-// APRResourceName computes the deterministic name of the shard'th alert
-// processing rule rendered for a (scope, alertRuleName) pair:
-//
-//	<kubepodnotready>-<a1b2c3d4>-<hcps>-<0>
-func APRResourceName(scope, alertRuleName string, shard int) string {
-	// The slug is the last "/"-separated segment of the alert rule name, or
-	// the whole name when it contains no separator.
-	alert := alertRuleName[strings.LastIndex(alertRuleName, "/")+1:]
-	slug := truncate(strings.ToLower(alert), maxAPRNameLength-32)
-	return fmt.Sprintf("%s-%s-%s-%d", slug, documentNameHash(scope, alertRuleName), truncate(strings.ToLower(scope), 12), shard)
-}
-
 func documentNameHash(scope, alertRuleName string) string {
 	h := fnv.New32a()
 	fmt.Fprintf(h, "%s~%s", strings.ToLower(scope), strings.ToLower(alertRuleName))
 	return fmt.Sprintf("%08x", h.Sum32())
 }
 
-func FormatScheduleTime(t time.Time) string {
-	return t.UTC().Format(scheduleTimeFormat)
+// ownershipDescription renders the rule description: a machine-readable
+// ownership segment followed by the human text. The ownership segment is
+// what maps a listed rule back to the catalog entry that owns it (ICM has
+// no tags).
+func ownershipDescription(scope, alertRuleName, jira, reason string) string {
+	return fmt.Sprintf("%s%s:alertRule=%s | ARO HCP alert suppression (jira: %s): %s",
+		ownershipPrefix, scope, alertRuleName, jira, reason)
 }
 
-// DesiredAPRRules computes the complete set of alert processing rules the
-// controller renders for a suppression.
-func DesiredAPRRules(scope, alertRuleName string, spec *fleetapi.AlertSuppressionSpec, amwResourceID string) map[string]armalertprocessingrules.AlertProcessingRule {
+// parseOwnership extracts the owning (scope, alertRuleName) from a listed
+// rule's description. ok is false for rules the controller did not render.
+func parseOwnership(description string) (scope, alertRuleName string, ok bool) {
+	segment, _, _ := strings.Cut(description, " | ")
+	rest, found := strings.CutPrefix(segment, ownershipPrefix)
+	if !found {
+		return "", "", false
+	}
+	var scopeFound bool
+	scope, rest, scopeFound = strings.Cut(rest, ":alertRule=")
+	if !scopeFound || scope == "" || rest == "" {
+		return "", "", false
+	}
+	return scope, rest, true
+}
+
+// DesiredASRules computes the complete set of ICM suppression rules the
+// controller renders for a suppression. The ICM ASR API accepts only one
+// value per condition, so the suppression's filter list is sharded across
+// multiple rules — one rule per filter value. A suppression without
+// filters renders a single whole-alert rule.
+func DesiredASRules(scope, alertRuleName string, spec *fleetapi.AlertSuppressionSpec, owner Owner) map[string]SuppressionRule {
 	shards := ShardFilters(spec.Filters)
 	if len(shards) == 0 {
 		shards = [][]string{nil}
 	}
 
-	rules := make(map[string]armalertprocessingrules.AlertProcessingRule, len(shards))
+	rules := make(map[string]SuppressionRule, len(shards))
 	for i, shardFilters := range shards {
-		rule := RenderAlertProcessingRule(scope, alertRuleName, spec, amwResourceID, shardFilters, i)
-		rules[*rule.Name] = rule
+		rule := RenderSuppressionRule(scope, alertRuleName, spec, owner, shardFilters, i)
+		rules[rule.Name] = rule
 	}
 	return rules
 }
 
-// RenderAlertProcessingRule renders one shard of a suppression into an alert
-// processing rule that removes all action groups for matching alerts.
-func RenderAlertProcessingRule(scope, alertRuleName string, spec *fleetapi.AlertSuppressionSpec, amwResourceID string, shardFilters []string, shard int) armalertprocessingrules.AlertProcessingRule {
-	conditions := []*armalertprocessingrules.Condition{
-		{
-			Field:    to.Ptr(armalertprocessingrules.FieldAlertRuleName),
-			Operator: to.Ptr(armalertprocessingrules.OperatorEquals),
-			Values:   []*string{to.Ptr(alertRuleName)},
-		},
-		{
-			Field:    to.Ptr(armalertprocessingrules.FieldMonitorCondition),
-			Operator: to.Ptr(armalertprocessingrules.OperatorEquals),
-			Values:   []*string{to.Ptr(monitorConditionFired)},
-		},
-	}
+// RenderSuppressionRule renders one shard of a suppression into an ICM
+// alert suppression rule that suppresses matching alerts at ingestion.
+//
+// Conditions (ANDed):
+//   - the ICM routing ID equals icmRoutingIDTestValue (ARO-HCP-DEV), the
+//     hardcoded safety gate that keeps rendered rules from ever matching
+//     production alerts while the suppression mechanism is under test, and
+//   - the ICM correlation ID starts with the composed match value: the
+//     alert rule name itself (whole-alert suppression, matching every
+//     instance of the rule) or the alert rule name prepended to the
+//     shard's single filter value (e.g. a cluster ID):
+//     <alertRuleName>/<filter>.
+func RenderSuppressionRule(scope, alertRuleName string, spec *fleetapi.AlertSuppressionSpec, owner Owner, shardFilters []string, shard int) SuppressionRule {
+	correlationID := alertRuleName
 	if len(shardFilters) > 0 {
-		conditions = append(conditions, &armalertprocessingrules.Condition{
-			Field:    to.Ptr(armalertprocessingrules.FieldAlertContext),
-			Operator: to.Ptr(armalertprocessingrules.OperatorContains),
-			Values:   to.SliceOfPtrs(shardFilters...),
-		})
+		correlationID += "/" + shardFilters[0]
 	}
 
-	rule := armalertprocessingrules.AlertProcessingRule{
-		Name:     to.Ptr(APRResourceName(scope, alertRuleName, shard)),
-		Location: to.Ptr(alertProcessingRuleLocation),
-		Tags: map[string]*string{
-			purposeTagKey:   to.Ptr(purposeTagValue),
-			scopeTagKey:     to.Ptr(scope),
-			alertRuleTagKey: to.Ptr(alertRuleName),
-			jiraTagKey:      to.Ptr(spec.Jira),
+	conditions := []RuleCondition{
+		{
+			Field:     icmConditionFieldRoutingID,
+			Operator:  icmConditionOperatorEquals,
+			Value:     []string{icmRoutingIDTestValue},
+			ValueType: icmConditionValueTypeRawString,
 		},
-		Properties: &armalertprocessingrules.AlertProcessingRuleProperties{
-			Enabled:     to.Ptr(true),
-			Description: to.Ptr(fmt.Sprintf("ARO HCP alert suppression (jira: %s): %s", spec.Jira, spec.Reason)),
-			Scopes:      []*string{to.Ptr(amwResourceID)},
-			Conditions:  conditions,
-			Actions: []armalertprocessingrules.ActionClassification{
-				&armalertprocessingrules.RemoveAllActionGroups{},
-			},
-			Schedule: &armalertprocessingrules.Schedule{
-				EffectiveFrom:  to.Ptr(FormatScheduleTime(spec.Start.Time)),
-				EffectiveUntil: to.Ptr(FormatScheduleTime(spec.End.Time)),
-			},
+		{
+			Field:     icmConditionFieldCorrelationID,
+			Operator:  icmConditionOperatorStartsWith,
+			Value:     []string{correlationID},
+			ValueType: icmConditionValueTypeRawString,
 		},
 	}
-	return rule
+
+	return SuppressionRule{
+		MatchRaisingLocation: false,
+		StartTime:            spec.Start.Time.UTC(),
+		EndTime:              spec.End.Time.UTC(),
+		Name:                 ASRResourceName(scope, alertRuleName, shard),
+		Description:          ownershipDescription(scope, alertRuleName, spec.Jira, spec.Reason),
+		Owner:                owner,
+		Status:               icmRuleStatusActive,
+		Priority:             icmRulePriority,
+		TriggerEvents:        []string{icmTriggerEventAlertIngest},
+		Conditions:           conditions,
+		ActionType:           icmActionTypeSuppress,
+		Action:               SuppressionAction{SuppressionMode: icmSuppressionModeSuppress},
+	}
 }
 
-// APRConfigHash returns a stable fingerprint of a rule's functional
-// configuration, computed from its Properties.
+// ASRConfigHash returns a stable fingerprint of a rule's functional
+// configuration, excluding server-populated fields (ID).
 //
-// Be sure to update TestAPRConfigHashCoversEveryRenderedProperty
+// Be sure to update TestASRConfigHashCoversEveryRenderedProperty
 // if this ever changes!
-func APRConfigHash(rule armalertprocessingrules.AlertProcessingRule) string {
-	p := rule.Properties
-	if p == nil {
-		return ""
-	}
-
+func ASRConfigHash(rule SuppressionRule) string {
 	h := fnv.New64a()
-	fmt.Fprintf(h, "enabled=%t\x00", derefBool(p.Enabled))
-	fmt.Fprintf(h, "description=%s\x00", deref(p.Description))
-	for _, s := range p.Scopes {
-		fmt.Fprintf(h, "scope=%s\x00", deref(s))
+	fmt.Fprintf(h, "matchRaisingLocation=%t\x00", rule.MatchRaisingLocation)
+	fmt.Fprintf(h, "startTime=%d\x00", rule.StartTime.UTC().UnixNano())
+	fmt.Fprintf(h, "endTime=%d\x00", rule.EndTime.UTC().UnixNano())
+	fmt.Fprintf(h, "name=%s\x00", rule.Name)
+	fmt.Fprintf(h, "description=%s\x00", rule.Description)
+	fmt.Fprintf(h, "owner=%s|%s\x00", rule.Owner.IDType, rule.Owner.ID)
+	fmt.Fprintf(h, "status=%s\x00", rule.Status)
+	fmt.Fprintf(h, "priority=%d\x00", rule.Priority)
+	for _, e := range rule.TriggerEvents {
+		fmt.Fprintf(h, "triggerEvent=%s\x00", e)
 	}
-	for _, c := range p.Conditions {
-		fmt.Fprintf(h, "condition=%s|%s", derefField(c.Field), derefOperator(c.Operator))
-		for _, v := range c.Values {
-			fmt.Fprintf(h, "|%s", deref(v))
+	for _, c := range rule.Conditions {
+		fmt.Fprintf(h, "condition=%s|%s|%s", c.Field, c.Operator, c.ValueType)
+		for _, v := range c.Value {
+			fmt.Fprintf(h, "|%s", v)
 		}
 		h.Write([]byte{0})
 	}
-	for _, a := range p.Actions {
-		fmt.Fprintf(h, "action=%s\x00", actionType(a))
-	}
-	var from, until string
-	if p.Schedule != nil {
-		from = deref(p.Schedule.EffectiveFrom)
-		until = deref(p.Schedule.EffectiveUntil)
-	}
-	fmt.Fprintf(h, "effectiveFrom=%s\x00", from)
-	fmt.Fprintf(h, "effectiveUntil=%s\x00", until)
+	fmt.Fprintf(h, "actionType=%s\x00", rule.ActionType)
+	fmt.Fprintf(h, "suppressionMode=%s\x00", rule.Action.SuppressionMode)
 	return fmt.Sprintf("%016x", h.Sum64())
 }
 
-func actionType(a armalertprocessingrules.ActionClassification) string {
-	switch a.(type) {
-	case *armalertprocessingrules.RemoveAllActionGroups:
-		return "removeAllActionGroups"
-	case *armalertprocessingrules.AddActionGroups:
-		return "addActionGroups"
-	default:
-		return fmt.Sprintf("unknown:%T", a)
-	}
+// IsOwnedASR reports whether the rule was rendered by this controller.
+func IsOwnedASR(rule SuppressionRule) bool {
+	return strings.HasPrefix(rule.Name, asrNamePrefix)
 }
 
-// IsOwnedAPR reports whether the rule was rendered by this controller.
-func IsOwnedAPR(rule armalertprocessingrules.AlertProcessingRule) bool {
-	return rule.Tags != nil && strings.EqualFold(deref(rule.Tags[purposeTagKey]), purposeTagValue)
+// ValidateSuppressionWindow reports whether the declared window satisfies
+// the ICM API's minimum rule duration.
+func ValidateSuppressionWindow(spec *fleetapi.AlertSuppressionSpec) bool {
+	return spec.End.Time.Sub(spec.Start.Time) >= minSuppressionWindow
 }
 
 func truncate(s string, max int) string {
@@ -256,32 +276,4 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max]
-}
-
-func deref(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
-}
-
-func derefBool(b *bool) bool {
-	if b == nil {
-		return false
-	}
-	return *b
-}
-
-func derefField(f *armalertprocessingrules.Field) string {
-	if f == nil {
-		return ""
-	}
-	return string(*f)
-}
-
-func derefOperator(o *armalertprocessingrules.Operator) string {
-	if o == nil {
-		return ""
-	}
-	return string(*o)
 }

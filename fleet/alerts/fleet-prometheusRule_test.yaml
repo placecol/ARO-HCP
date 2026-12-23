@@ -84,20 +84,20 @@ tests:
   - eval_time: 6m
     alertname: FleetControllerPanic
     exp_alerts: []
-# Test: AlertSuppressionRuleCountNearCap fires above 80% of the cap
+# Test: AlertSuppressionRuleCountHigh fires on an abnormally large count
 - interval: 1m
   input_series:
-  - series: 'alertsuppression_actual_rules{mechanism="apr", subscription="00000000-0000-0000-0000-000000000000"}'
+  - series: 'alertsuppression_actual_rules{mechanism="icm-asr", subscription="00000000-0000-0000-0000-000000000000"}'
     values: "850x20"
   alert_rule_test:
   - eval_time: 15m
-    alertname: AlertSuppressionRuleCountNearCap
+    alertname: AlertSuppressionRuleCountHigh
     exp_alerts:
     - exp_labels:
         component: fleet
         severity: warning
         subscription: "00000000-0000-0000-0000-000000000000"
       exp_annotations:
-        description: 'Rendered alert processing rules in subscription 00000000-0000-0000-0000-000000000000 are near the 1000-per-subscription cap; new suppressions will begin to fail.'
+        description: 'Rendered ICM suppression rules in subscription 00000000-0000-0000-0000-000000000000 are abnormally high; check for unintended suppression declarations.'
         runbook_url: 'TBD'
-        summary: 'Alert suppression rule count near the cap in subscription 00000000-0000-0000-0000-000000000000'
+        summary: 'Alert suppression rule count is abnormally high in subscription 00000000-0000-0000-0000-000000000000'

@@ -465,7 +465,7 @@ var _ = Describe("SRE", func() {
 			Expect(err.Error()).To(ContainSubstring(vmName), "error should reference VM name %q", vmName)
 		})
 
-	It("should be able to perform alert suppression rule CRUD operations and render alert processing rules",
+	It("should be able to perform alert suppression rule CRUD operations and render ICM suppression rules",
 		labels.RequireNothing,
 		labels.Medium,
 		labels.Positive,
@@ -497,7 +497,7 @@ var _ = Describe("SRE", func() {
 			By("creating a test alert rule")
 			// The rule group must exist and be enabled for the fleet
 			// controller to catalog it. The test asserts on the rendered
-			// alert processing rules, not on fired alerts, so the rule is
+			// suppression rules, not on fired alerts, so the rule is
 			// inert (it never fires) and carries no action groups.
 			inertExpression := "vector(0) > 0"
 			err = tc.CreatePrometheusRuleGroupAlertRule(ctx, servicesAMW, ruleGroupName, alertName, inertExpression, nil, nil)
@@ -546,9 +546,9 @@ var _ = Describe("SRE", func() {
 			Expect(retrieved.Suppression.Filters).To(Equal([]string{"cluster-one", "cluster-two"}), "retrieved suppression filters mismatch (expected deduplicated and sorted)")
 
 			By("updating the alert suppression rule")
-			// Six filters exceed the five values one alert processing rule
-			// condition allows, so the controller shards the suppression
-			// across two rules.
+			// The ICM ASR API accepts only one value per condition, so the
+			// controller shards the suppression across one rule per
+			// filter value.
 			updateReq := framework.AlertRuleRequest{
 				Suppression: &framework.AlertRuleRequestSuppression{
 					Filters: []string{"cluster-one", "cluster-two", "cluster-three", "cluster-four", "cluster-five", "cluster-six"},
@@ -576,12 +576,13 @@ var _ = Describe("SRE", func() {
 				"alert rule %q was never listed in the alert rule catalog", alertRuleName)
 
 			By("waiting for the fleet controller to render the suppression")
-			// The controller renders the declared suppression into alert
-			// processing rules on its next reconcile, recording their names
-			// in the catalog entry's status and reporting the outcome on the
-			// Rendered condition. Its observed generation must match the
-			// update, and the six filters must shard across two rules.
-			const expectedAPRCount = 2
+			// The controller renders the declared suppression into ICM
+			// suppression rules on its next reconcile, recording their
+			// names in the catalog entry's status and reporting the
+			// outcome on the Rendered condition. Its observed generation
+			// must match the update, and the six filters must shard
+			// across six rules (one value per condition).
+			const expectedRuleCount = 6
 			Eventually(func(g Gomega) {
 				rule, err := tc.GetAlertSuppressionRule(ctx, scope, alertRuleName, http.StatusOK)
 				g.Expect(err).NotTo(HaveOccurred(), "failed to get alert suppression rule %q", alertRuleName)
@@ -593,11 +594,11 @@ var _ = Describe("SRE", func() {
 				g.Expect(rendered.Status).To(Equal(metav1.ConditionTrue),
 					"alert rule %q %s condition is %s (reason %q: %s), expected True",
 					alertRuleName, rendered.Type, rendered.Status, rendered.Reason, rendered.Message)
-				g.Expect(rule.RenderedAPRs).To(HaveLen(expectedAPRCount),
-					"alert rule %q rendered alert processing rules %v, expected %d (one per five-filter shard)",
-					alertRuleName, rule.RenderedAPRs, expectedAPRCount)
+				g.Expect(rule.RenderedRules).To(HaveLen(expectedRuleCount),
+					"alert rule %q rendered suppression rules %v, expected %d",
+					alertRuleName, rule.RenderedRules, expectedRuleCount)
 			}).WithTimeout(5*time.Minute).WithPolling(15*time.Second).Should(Succeed(),
-				"the fleet controller never rendered the suppression of %q into the expected alert processing rules", alertRuleName)
+				"the fleet controller never rendered the suppression of %q into the expected ICM suppression rules", alertRuleName)
 
 			By("clearing the suppression with a null PUT")
 			cleared, err := tc.PutAlertSuppressionRule(ctx, scope, alertRuleName, framework.AlertRuleRequest{}, http.StatusOK)

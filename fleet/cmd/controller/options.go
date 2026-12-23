@@ -42,6 +42,7 @@ import (
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/storage/fleetcosmosstorage"
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/storage/kubeappliercosmosstorage"
 	"github.com/Azure/ARO-HCP/fleet/pkg/compute"
+	"github.com/Azure/ARO-HCP/fleet/pkg/controllers/alertsuppression"
 	"github.com/Azure/ARO-HCP/fleet/pkg/manager"
 	"github.com/Azure/ARO-HCP/internal/azsdk"
 	"github.com/Azure/ARO-HCP/internal/ocm"
@@ -76,7 +77,10 @@ type RawControllerOptions struct {
 	AlertSupRetireAfter     time.Duration
 	AlertSupScopeAMWs       []string
 	AlertSupPromRuleGroupRG string
-	AlertSupAprRG           string
+	AlertSupICMMode         string
+	AlertSupICMServiceID    string
+	AlertSupICMBaseURL      string
+	AlertSupICMAuthToken    string
 
 	NodePoolProfile string
 
@@ -111,7 +115,10 @@ func BindControllerOptions(opts *RawControllerOptions, cmd *cobra.Command) error
 	cmd.Flags().DurationVar(&opts.AlertSupRetireAfter, "alert-suppression-retire-after", opts.AlertSupRetireAfter, "How long an alert rule must be missing upstream before the alert suppression controller retires its catalog entry and the suppression declared on it.")
 	cmd.Flags().StringArrayVar(&opts.AlertSupScopeAMWs, "alert-suppression-scope", opts.AlertSupScopeAMWs, "Alert suppression scope mapping '<scope>=<azure monitor workspace resource ID>' (e.g. hcps=/subscriptions/.../microsoft.monitor/accounts/hcps-eastus). Can be specified multiple times; at least one is required to enable the controller.")
 	cmd.Flags().StringVar(&opts.AlertSupPromRuleGroupRG, "alert-suppression-rule-groups-resource-group", opts.AlertSupPromRuleGroupRG, "Regional resource group hosting the Prometheus rule groups (the alert rule catalog source); the controller only reads from it.")
-	cmd.Flags().StringVar(&opts.AlertSupAprRG, "alert-suppression-apr-resource-group", opts.AlertSupAprRG, "Dedicated resource group where the controller renders alert processing rules (suppression actual state).")
+	cmd.Flags().StringVar(&opts.AlertSupICMMode, "alert-suppression-icm-mode", opts.AlertSupICMMode, "Alert suppression actual-state backend: 'icm' renders into the ICM suppression rule API, 'mock' renders into the controller's in-memory rule store (for environments where ICM is unavailable, e.g. dev and int).")
+	cmd.Flags().StringVar(&opts.AlertSupICMServiceID, "alert-suppression-icm-service-id", opts.AlertSupICMServiceID, "ICM service (numeric or public GUID) owning the rendered suppression rules. Required in icm mode.")
+	cmd.Flags().StringVar(&opts.AlertSupICMBaseURL, "alert-suppression-icm-base-url", opts.AlertSupICMBaseURL, "Base URL of the ICM suppression rule API (e.g. https://api.icm.microsoft.com). Required in icm mode.")
+	cmd.Flags().StringVar(&opts.AlertSupICMAuthToken, "alert-suppression-icm-auth-token", opts.AlertSupICMAuthToken, "Static bearer token used to authenticate to the ICM suppression rule API instead of the managed identity. For manual testing only (e.g. a user token from the ICM UI, when running fleet in a local container); never set by deployment manifests. Ignored unless icm mode is set. Can also be set via the ALERT_SUPPRESSION_ICM_AUTH_TOKEN environment variable.")
 	cmd.Flags().StringVar(&opts.NodePoolProfile, "nodepool-profile", opts.NodePoolProfile, "Shadow-only node pool tier profile (ci, development, integration, production); empty disables reporting. Never mutates pools.")
 	cmd.Flags().IntVar(&opts.AzureRegionAvailabilityZoneCount, "azure-region-availability-zone-count", opts.AzureRegionAvailabilityZoneCount, fmt.Sprintf("Number of availability zones the region offers. Node pool planning fails if this is below %d.", compute.RequiredAvailabilityZones))
 	for _, flag := range []string{
@@ -132,10 +139,12 @@ func BindControllerOptions(opts *RawControllerOptions, cmd *cobra.Command) error
 
 type validatedControllerOptions struct {
 	*RawControllerOptions
-	cloudConfiguration cloud.Configuration
-	nodePoolProfile    *compute.Profile
-	nodePoolZones      []string
-	alertSupScopes     map[string]string
+	cloudConfiguration   cloud.Configuration
+	nodePoolProfile      *compute.Profile
+	nodePoolZones        []string
+	alertSupScopes       map[string]string
+	alertSupICMMode      string
+	alertSupICMAuthToken string
 }
 
 type ValidatedControllerOptions struct {
@@ -179,15 +188,38 @@ func (o *RawControllerOptions) Validate(ctx context.Context) (*ValidatedControll
 	if err != nil {
 		return nil, err
 	}
-	if len(alertSupScopes) > 0 || o.AlertSupPromRuleGroupRG != "" || o.AlertSupAprRG != "" {
+	// The ICM auth token may come from the flag or the environment; the
+	// flag wins. It is only meaningful in icm mode.
+	alertSupICMAuthToken := strings.TrimSpace(o.AlertSupICMAuthToken)
+	if alertSupICMAuthToken == "" {
+		alertSupICMAuthToken = strings.TrimSpace(os.Getenv("ALERT_SUPPRESSION_ICM_AUTH_TOKEN"))
+	}
+	alertSupICMMode := strings.ToLower(strings.TrimSpace(o.AlertSupICMMode))
+	if len(alertSupScopes) > 0 || o.AlertSupPromRuleGroupRG != "" || alertSupICMMode != "" || o.AlertSupICMServiceID != "" || o.AlertSupICMBaseURL != "" || alertSupICMAuthToken != "" {
 		if len(alertSupScopes) == 0 {
 			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-scope is required when alert suppression is configured"))
 		}
 		if o.AlertSupPromRuleGroupRG == "" {
 			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-rule-groups-resource-group is required when alert suppression is configured"))
 		}
-		if o.AlertSupAprRG == "" {
-			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-apr-resource-group is required when alert suppression is configured"))
+		if alertSupICMMode == "" {
+			alertSupICMMode = alertsuppression.ICMModeICM
+		}
+		if alertSupICMMode != alertsuppression.ICMModeICM && alertSupICMMode != alertsuppression.ICMModeMock {
+			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-icm-mode must be %q or %q", alertsuppression.ICMModeICM, alertsuppression.ICMModeMock))
+		}
+		if alertSupICMMode == alertsuppression.ICMModeICM {
+			if o.AlertSupICMServiceID == "" {
+				return nil, utils.TrackError(fmt.Errorf("--alert-suppression-icm-service-id is required when alert suppression is configured in icm mode"))
+			}
+			if o.AlertSupICMBaseURL == "" {
+				return nil, utils.TrackError(fmt.Errorf("--alert-suppression-icm-base-url is required when alert suppression is configured in icm mode"))
+			}
+		}
+		if o.AlertSupICMServiceID != "" {
+			if _, err := alertsuppression.ParseOwnerID(o.AlertSupICMServiceID); err != nil {
+				return nil, utils.TrackError(fmt.Errorf("--alert-suppression-icm-service-id: %w", err))
+			}
 		}
 		if o.AlertSupPollInterval <= 0 {
 			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-poll-interval must be positive when alert suppression is configured"))
@@ -213,6 +245,8 @@ func (o *RawControllerOptions) Validate(ctx context.Context) (*ValidatedControll
 			nodePoolProfile:      nodePoolProfile,
 			nodePoolZones:        nodePoolZones,
 			alertSupScopes:       alertSupScopes,
+			alertSupICMMode:      alertSupICMMode,
+			alertSupICMAuthToken: alertSupICMAuthToken,
 		},
 	}, nil
 }
@@ -260,7 +294,10 @@ type controllerOptions struct {
 	alertSupRetireAfter     time.Duration
 	alertSupScopes          map[string]string
 	alertSupPromRuleGroupRG string
-	alertSupAprRG           string
+	alertSupICMMode         string
+	alertSupICMServiceID    string
+	alertSupICMBaseURL      string
+	alertSupICMAuthToken    string
 }
 
 type ControllerOptions struct {
@@ -333,7 +370,10 @@ func (o *ValidatedControllerOptions) Complete(ctx context.Context) (*ControllerO
 			alertSupRetireAfter:     o.AlertSupRetireAfter,
 			alertSupScopes:          o.alertSupScopes,
 			alertSupPromRuleGroupRG: o.AlertSupPromRuleGroupRG,
-			alertSupAprRG:           o.AlertSupAprRG,
+			alertSupICMMode:         o.alertSupICMMode,
+			alertSupICMServiceID:    o.AlertSupICMServiceID,
+			alertSupICMBaseURL:      o.AlertSupICMBaseURL,
+			alertSupICMAuthToken:    o.alertSupICMAuthToken,
 		},
 	}, nil
 }
@@ -373,7 +413,10 @@ func (o *ControllerOptions) Run(ctx context.Context) error {
 		AlertSupRetireAfter:     o.alertSupRetireAfter,
 		AlertSupScopes:          o.alertSupScopes,
 		AlertSupPromRuleGroupRG: o.alertSupPromRuleGroupRG,
-		AlertSupAprRG:           o.alertSupAprRG,
+		AlertSupICMMode:         o.alertSupICMMode,
+		AlertSupICMServiceID:    o.alertSupICMServiceID,
+		AlertSupICMBaseURL:      o.alertSupICMBaseURL,
+		AlertSupICMAuthToken:    o.alertSupICMAuthToken,
 	}
 	return mgr.Run(ctx)
 }

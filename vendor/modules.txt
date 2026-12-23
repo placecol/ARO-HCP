@@ -293,10 +293,6 @@ github.com/Azure/azure-sdk-for-go/sdk/messaging/azeventhubs/v2/internal/exported
 github.com/Azure/azure-sdk-for-go/sdk/messaging/azeventhubs/v2/internal/sas
 github.com/Azure/azure-sdk-for-go/sdk/messaging/azeventhubs/v2/internal/sbauth
 github.com/Azure/azure-sdk-for-go/sdk/messaging/azeventhubs/v2/internal/utils
-# github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertprocessingrules/armalertprocessingrules v0.1.0
-## explicit; go 1.24.0
-github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertprocessingrules/armalertprocessingrules
-github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertprocessingrules/armalertprocessingrules/fake
 # github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertsmanagement/armalertsmanagement v0.11.0
 ## explicit; go 1.24.0
 github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertsmanagement/armalertsmanagement

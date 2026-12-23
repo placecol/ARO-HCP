@@ -18,8 +18,8 @@
 // groups) and declaring operator-supplied suppressions on cataloged rules
 // (via Geneva Actions). Reads and writes go through the AlertRuleCatalogEntry
 // documents in the regional CosmosDB; the controller renders the declared
-// desired state into the suppression mechanism (Azure alert processing
-// rules). The Admin API itself holds no Azure or ICM suppression permission.
+// desired state into the suppression mechanism (ICM alert suppression
+// rules). The Admin API itself holds no ICM suppression permission.
 package alertmanagement
 
 import (
@@ -48,9 +48,14 @@ const (
 	maxSuppressionWindow = 30 * 24 * time.Hour
 	// maxSuppressionLeadTime bounds how far ahead a suppression may be
 	// scheduled. Suppressions are rendered at declaration, so a scheduled
-	// suppression holds alert processing rule capacity (capped per
-	// subscription) from the moment it is declared.
+	// suppression holds ICM suppression rule capacity from the moment it
+	// is declared.
 	maxSuppressionLeadTime = 30 * 24 * time.Hour
+
+	// minSuppressionWindow is the ICM suppression rule API's minimum rule
+	// duration: the end time must be at least five minutes after the
+	// start time.
+	minSuppressionWindow = 5 * time.Minute
 
 	maxJiraLength   = 64
 	maxReasonLength = 1024
@@ -59,10 +64,11 @@ const (
 	maxFilterLength = 512
 
 	// minFilterLength is the minimum length of a suppression filter.
-	// Filters are a Contains match on the alert context, which every
-	// instance of a rule shares (cluster IDs, resource names): a blank or
-	// one/two-character substring matches effectively every instance,
-	// making the filter an accidental whole-alert suppression.
+	// Filters are a starts-with match on the ICM incident correlation ID,
+	// which every instance of a rule shares (cluster IDs and similar
+	// stable identifiers): a blank or one/two-character prefix would
+	// match effectively every instance, making the filter an accidental
+	// whole-alert suppression.
 	minFilterLength = 3
 )
 
@@ -102,9 +108,9 @@ type AlertRule struct {
 	// Suppression is the operator-declared desired state, or null when the
 	// rule is not suppressed.
 	Suppression *AlertRuleSuppression `json:"suppression"`
-	// RenderedAPRs names the alert processing rules the controller has
-	// rendered for the suppression (one per filter shard).
-	RenderedAPRs []string `json:"renderedAPRs,omitempty"`
+	// RenderedRules names the ICM suppression rules the controller has
+	// rendered for the suppression (one per suppressed alert rule).
+	RenderedRules []string `json:"renderedRules,omitempty"`
 	// MissingSince is when the controller first observed the alert rule
 	// absent upstream, or null while it is present. The entry is retired
 	// once the rule has been missing for the controller's retirement
@@ -119,9 +125,9 @@ type AlertRule struct {
 // AlertRuleSuppression is the API representation of a suppression
 // declaration on an alert rule.
 type AlertRuleSuppression struct {
-	// Filters narrows the suppression to alerts whose alert context contains
-	// one of these substrings (e.g. cluster IDs). An empty list suppresses
-	// every instance of the alert rule.
+	// Filters narrows the suppression to alerts whose ICM correlation ID
+	// starts with one of these values (e.g. cluster IDs). An empty list
+	// suppresses every instance of the alert rule.
 	Filters []string `json:"filters,omitempty"`
 	// Jira is the mandatory tracking reference for the follow-up work that
 	// retires the suppression.
@@ -149,9 +155,9 @@ type AlertRulePutRequest struct {
 // AlertRulePutRequestSuppression is the suppression declaration carried by
 // the Suppress operation.
 type AlertRulePutRequestSuppression struct {
-	// Filters narrows the suppression to alerts whose alert context contains
-	// one of these substrings (e.g. cluster IDs). An empty or omitted list
-	// suppresses every instance of the named alert rule.
+	// Filters narrows the suppression to alerts whose ICM correlation ID
+	// starts with one of these values (e.g. cluster IDs). An empty or
+	// omitted list suppresses every instance of the named alert rule.
 	Filters []string `json:"filters,omitempty"`
 	// Jira is the mandatory tracking reference for the follow-up work that
 	// retires the suppression.
@@ -296,6 +302,10 @@ func validatePutRequest(body AlertRulePutRequestSuppression, now time.Time) erro
 		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
 			"\"end\" must be after \"start\"")
 	}
+	if body.End.Sub(body.Start) < minSuppressionWindow {
+		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
+			"suppression window must be at least %s: the ICM suppression rule API rejects shorter windows", minSuppressionWindow)
+	}
 	if !body.End.After(now) {
 		return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
 			"\"end\" must be in the future: expired windows are not declarable")
@@ -320,7 +330,7 @@ func validatePutRequest(body AlertRulePutRequestSuppression, now time.Time) erro
 		}
 		if len(trimmed) < minFilterLength {
 			return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
-				"each filter must be at least %d characters: filters are a contains match on the alert context, so a shorter value would suppress every instance", minFilterLength)
+				"each filter must be at least %d characters: filters are a starts-with match on the ICM correlation ID, so a shorter value would suppress every instance", minFilterLength)
 		}
 		if len(trimmed) > maxFilterLength {
 			return coreapi.NewCloudError(http.StatusBadRequest, coreapi.CloudErrorCodeInvalidRequestContent, "",
@@ -365,7 +375,7 @@ func summarizeAlertRule(entry *fleetapi.AlertRuleCatalogEntry) AlertRule {
 		Scope:         entry.Status.Scope,
 		AlertRuleName: entry.Status.AlertRuleName,
 		Generation:    entry.Generation,
-		RenderedAPRs:  entry.Status.RenderedAPRs,
+		RenderedRules: entry.Status.RenderedRules,
 		MissingSince:  entry.Status.MissingSince,
 		Conditions:    entry.Status.Conditions,
 	}

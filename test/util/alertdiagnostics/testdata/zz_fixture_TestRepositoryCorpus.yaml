@@ -2431,18 +2431,18 @@
         unsupported: ""
 - source: dev-infrastructure/modules/metrics/rules/generatedDevServicesPrometheusAlertingRules.bicep
   group: fleet
-  alert: AlertSuppressionRuleCountNearCap
+  alert: AlertSuppressionRuleCountHigh
   occurrence: 1
-  input: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+  input: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="icm-asr"}) > 800
   uses:
     - alertsuppression_actual_rules
   plan:
-    expression: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+    expression: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="icm-asr"}) > 800
     conditions:
-      - expression: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+      - expression: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="icm-asr"}) > 800
         path: root
         queries:
-          - expression: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="apr"})
+          - expression: max by (subscription, cluster, region) (alertsuppression_actual_rules{mechanism="icm-asr"})
             role: signal
         thresholds:
           - operator: '>'
@@ -11049,19 +11049,19 @@
   uses: []
 - source: fleet/alerts/fleet-prometheusRule.yaml
   group: fleet
-  alert: AlertSuppressionRuleCountNearCap
+  alert: AlertSuppressionRuleCountHigh
   occurrence: 1
   input: |
-    max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+    max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="icm-asr"}) > 800
   uses:
     - alertsuppression_actual_rules
   plan:
-    expression: max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+    expression: max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="icm-asr"}) > 800
     conditions:
-      - expression: max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="apr"}) > 800
+      - expression: max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="icm-asr"}) > 800
         path: root
         queries:
-          - expression: max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="apr"})
+          - expression: max by (subscription, cluster) (alertsuppression_actual_rules{mechanism="icm-asr"})
             role: signal
         thresholds:
           - operator: '>'

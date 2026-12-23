@@ -242,7 +242,7 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Rendered APR Rules (cap: 1000/subscription)",
+      "title": "Rendered Suppression Rules (ICM)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -262,16 +262,6 @@
           "expr": "max by (subscription) (alertsuppression_actual_rules{cluster=\"$cluster\"})",
           "legendFormat": "{{subscription}}",
           "refId": "A",
-          "range": true
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(alertsuppression_actual_rules{}) * 0 + 1000",
-          "legendFormat": "1000 cap",
-          "refId": "B",
           "range": true
         }
       ],
@@ -335,7 +325,7 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Stuck Rules (APR that cannot be deleted, should be 0)",
+      "title": "Stuck Rules (suppression rules that cannot be deleted, should be 0)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -600,7 +590,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (api, status_code) (rate(alertsuppression_api_requests_total{cluster=\"$cluster\"}[$__rate_interval])) * 60",
+          "expr": "sum by (api, status_code) (rate(alertsuppression_api_requests_total{cluster=\"$cluster\", api!=\"v3suppressionrules\"}[$__rate_interval])) * 60",
           "legendFormat": "{{api}} {{status_code}}",
           "refId": "A",
           "range": true
@@ -896,6 +886,89 @@
           },
           "mappings": [],
           "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [
+            "sum"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "ICM API Requests (per minute)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 32
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (operation, status_code) (rate(alertsuppression_api_requests_total{cluster=\"$cluster\", api=\"v3suppressionrules\"}[$__rate_interval])) * 60",
+          "legendFormat": "{{operation}} {{status_code}}",
+          "refId": "A",
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "bars",
+            "fillOpacity": 100,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 0,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "unit": "short"
         },
         "overrides": []
       },

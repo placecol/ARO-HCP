@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/Azure/ARO-HCP/fleet/pkg/compute"
 )
 
@@ -43,14 +45,18 @@ func TestValidate(t *testing.T) {
 				"services=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/services-test",
 			},
 			AlertSupPromRuleGroupRG: "rules-rg",
-			AlertSupAprRG:           "apr-rg",
+			AlertSupICMMode:         "icm",
+			AlertSupICMServiceID:    "12345",
+			AlertSupICMBaseURL:      "https://icm.example.com",
 		}
 	}
 
 	clearAlertSup := func(opts *RawControllerOptions) {
 		opts.AlertSupScopeAMWs = nil
 		opts.AlertSupPromRuleGroupRG = ""
-		opts.AlertSupAprRG = ""
+		opts.AlertSupICMMode = ""
+		opts.AlertSupICMServiceID = ""
+		opts.AlertSupICMBaseURL = ""
 		opts.AlertSupPollInterval = 0
 		opts.AlertSupRetireAfter = 0
 	}
@@ -96,12 +102,61 @@ func TestValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "alert suppression scopes require both resource groups",
+			name: "alert suppression scopes require the ICM service ID in icm mode",
 			modify: func(opts *RawControllerOptions) {
-				opts.AlertSupAprRG = ""
+				opts.AlertSupICMServiceID = ""
 			},
 			wantErr:     true,
-			errContains: "--alert-suppression-apr-resource-group is required",
+			errContains: "--alert-suppression-icm-service-id is required",
+		},
+		{
+			name: "alert suppression scopes require the ICM base URL in icm mode",
+			modify: func(opts *RawControllerOptions) {
+				opts.AlertSupICMBaseURL = ""
+			},
+			wantErr:     true,
+			errContains: "--alert-suppression-icm-base-url is required",
+		},
+		{
+			name: "mock mode needs no ICM configuration",
+			modify: func(opts *RawControllerOptions) {
+				opts.AlertSupICMMode = "mock"
+				opts.AlertSupICMServiceID = ""
+				opts.AlertSupICMBaseURL = ""
+			},
+		},
+		{
+			// The auth token counts as alert suppression configuration: it
+			// must not silently enable a half-configured controller.
+			name: "alert suppression ICM auth token alone is rejected",
+			modify: func(opts *RawControllerOptions) {
+				clearAlertSup(opts)
+				opts.AlertSupICMAuthToken = "some-user-token"
+			},
+			wantErr:     true,
+			errContains: "--alert-suppression-scope is required",
+		},
+		{
+			name: "the ICM auth token is accepted alongside full icm configuration",
+			modify: func(opts *RawControllerOptions) {
+				opts.AlertSupICMAuthToken = "some-user-token"
+			},
+		},
+		{
+			name: "an invalid ICM mode is rejected",
+			modify: func(opts *RawControllerOptions) {
+				opts.AlertSupICMMode = "carrier-pigeon"
+			},
+			wantErr:     true,
+			errContains: "--alert-suppression-icm-mode must be",
+		},
+		{
+			name: "an invalid ICM service ID is rejected",
+			modify: func(opts *RawControllerOptions) {
+				opts.AlertSupICMServiceID = "not-a-service-id"
+			},
+			wantErr:     true,
+			errContains: "--alert-suppression-icm-service-id",
 		},
 		{
 			name:   "alert suppression is disabled when no flag is set",
@@ -110,11 +165,11 @@ func TestValidate(t *testing.T) {
 		{
 			// Without the all-or-nothing gate this reaches NewController,
 			// which rejects the missing scope and fails instantiation of
-			// every fleet controller.
-			name: "alert suppression apr resource group alone is rejected",
+			// every fleet controllers.
+			name: "alert suppression ICM configuration alone is rejected",
 			modify: func(opts *RawControllerOptions) {
 				clearAlertSup(opts)
-				opts.AlertSupAprRG = "apr-rg"
+				opts.AlertSupICMMode = "mock"
 			},
 			wantErr:     true,
 			errContains: "--alert-suppression-scope is required",
@@ -140,8 +195,6 @@ func TestValidate(t *testing.T) {
 			name: "alert suppression scope values must be scope=id pairs",
 			modify: func(opts *RawControllerOptions) {
 				opts.AlertSupScopeAMWs = []string{"not-a-pair"}
-				opts.AlertSupPromRuleGroupRG = "rules-rg"
-				opts.AlertSupAprRG = "apr-rg"
 			},
 			wantErr: true,
 		},
@@ -151,8 +204,6 @@ func TestValidate(t *testing.T) {
 				opts.AlertSupScopeAMWs = []string{
 					"hcps=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm",
 				}
-				opts.AlertSupPromRuleGroupRG = "rules-rg"
-				opts.AlertSupAprRG = "apr-rg"
 			},
 			wantErr: true,
 		},
@@ -178,6 +229,45 @@ func TestValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestValidateICMAuthTokenEnvFallback verifies the ICM auth token falls
+// back to the ALERT_SUPPRESSION_ICM_AUTH_TOKEN environment variable when
+// the flag is unset.
+func TestValidateICMAuthTokenEnvFallback(t *testing.T) {
+	t.Setenv("ALERT_SUPPRESSION_ICM_AUTH_TOKEN", "env-token")
+
+	base := func() *RawControllerOptions {
+		return &RawControllerOptions{
+			CloudEnvironment:     "AzurePublicCloud",
+			Region:               "westus3",
+			CosmosURL:            "https://cosmos.example.com",
+			CosmosName:           "fleet-db",
+			ClustersServiceURL:   "https://cs.example.com",
+			KubeNamespace:        "fleet-system",
+			LeaderElectionID:     "fleet-controller",
+			AlertSupPollInterval: time.Minute,
+			AlertSupRetireAfter:  time.Hour,
+			AlertSupScopeAMWs: []string{
+				"hcps=/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Monitor/accounts/hcps-test",
+			},
+			AlertSupPromRuleGroupRG: "rules-rg",
+			AlertSupICMMode:         "mock",
+		}
+	}
+
+	// The env token alone is alert suppression configuration and must be
+	// rejected like any other partial configuration.
+	opts := base()
+	opts.AlertSupScopeAMWs = nil
+	opts.AlertSupPromRuleGroupRG = ""
+	opts.AlertSupICMMode = ""
+	_, err := opts.Validate(context.Background())
+	require.ErrorContains(t, err, "--alert-suppression-scope is required")
+
+	// Alongside the rest of the configuration it validates fine.
+	_, err = base().Validate(context.Background())
+	require.NoError(t, err)
 }
 
 func TestResolveNodePoolProfile(t *testing.T) {

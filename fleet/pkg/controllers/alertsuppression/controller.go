@@ -35,7 +35,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	azcorearm "github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertprocessingrules/armalertprocessingrules"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/prometheusrulegroups/armprometheusrulegroups"
 
 	"github.com/Azure/ARO-HCP/arohcp-cosmos-client/api/fleetapi"
@@ -65,17 +64,34 @@ type Config struct {
 
 	// Scopes maps a scope name (e.g. "hcps", "services") to the Azure
 	// Monitor Workspace resource ID whose alerts the scope covers. Alert
-	// rules are cataloged per scope, and a rendered alert processing rule is
-	// scoped to the workspace of its suppression's scope.
+	// rules are cataloged per scope from the workspace-scoped Prometheus
+	// rule groups.
 	Scopes map[string]string
 
 	// PromRuleGroupRG is the regional resource group hosting the
 	// Prometheus rule groups.
 	PromRuleGroupRG string
 
-	// AprRG is the dedicated resource group where the controller
-	// renders alert processing rules.
-	AprRG string
+	// ICMMode selects the suppression actual-state backend: ICMModeICM
+	// (the real ICM suppression rule API) or ICMModeMock (the in-process
+	// rule store, for environments where ICM is unavailable).
+	ICMMode string
+
+	// ICMServiceID is the ICM service (numeric or public ID) owning the
+	// rendered rules. Required in ICM mode; ignored in mock mode.
+	ICMServiceID string
+
+	// ICMBaseURL is the ICM suppression rule API base URL. Required in
+	// ICM mode; ignored in mock mode.
+	ICMBaseURL string
+
+	// ICMAuthToken is a static bearer token used to authenticate to the
+	// ICM suppression rule API instead of the managed identity's AAD
+	// credential. This exists for manual testing in restrictive
+	// environments (e.g. int), where a user token acquired from the ICM UI
+	// is the only available credential; it is not wired into any
+	// deployment manifest.
+	ICMAuthToken string
 }
 
 // Controller periodically reconciles operator-declared alert suppression
@@ -91,13 +107,12 @@ type Controller struct {
 	scopes []scopeConfig
 
 	promRuleGroupRG string
-	aprRG           string
 	subscription    string
 
-	aprClient      *armAPRClient
+	icmMode        string
+	icmOwner       Owner
+	asrClient      suppressionRuleClient
 	promRuleGroups promRuleGroupLister
-	azureCred      azcore.TokenCredential
-	azureOpts      *policy.ClientOptions
 
 	clock clock.PassiveClock
 	queue workqueue.TypedRateLimitingInterface[string]
@@ -123,7 +138,7 @@ func NewController(
 	credential azcore.TokenCredential,
 	clientOptions *policy.ClientOptions,
 ) (*Controller, error) {
-	if len(config.Scopes) == 0 && config.PromRuleGroupRG == "" && config.AprRG == "" {
+	if len(config.Scopes) == 0 && config.PromRuleGroupRG == "" && config.ICMMode == "" {
 		return &Controller{
 			name:          AlertSuppressionControllerName,
 			fleetDBClient: fleetDBClient,
@@ -137,8 +152,18 @@ func NewController(
 	if config.PromRuleGroupRG == "" {
 		return nil, fmt.Errorf("alert suppression requires a Prometheus rule groups resource group")
 	}
-	if config.AprRG == "" {
-		return nil, fmt.Errorf("alert suppression requires a dedicated alert processing rules resource group")
+	mode := strings.ToLower(config.ICMMode)
+	if mode == "" {
+		mode = ICMModeICM
+	}
+	if mode != ICMModeICM && mode != ICMModeMock {
+		return nil, fmt.Errorf("alert suppression ICM mode %q must be %q or %q", config.ICMMode, ICMModeICM, ICMModeMock)
+	}
+	if mode == ICMModeICM && config.ICMServiceID == "" {
+		return nil, fmt.Errorf("alert suppression requires an ICM service ID in ICM mode")
+	}
+	if mode == ICMModeICM && config.ICMBaseURL == "" {
+		return nil, fmt.Errorf("alert suppression requires an ICM base URL in ICM mode")
 	}
 	if clientOptions == nil {
 		clientOptions = &policy.ClientOptions{}
@@ -149,13 +174,24 @@ func NewController(
 		return nil, err
 	}
 
-	apr, err := newArmAPRClient(subscription, credential, clientOptions)
+	asrClient, err := newSuppressionRuleClient(mode, config.ICMBaseURL, config.ICMServiceID, config.ICMAuthToken, credential, clientOptions)
 	if err != nil {
 		return nil, err
 	}
 	ruleGroups, err := newArmPromRuleGroupLister(subscription, credential, clientOptions)
 	if err != nil {
 		return nil, err
+	}
+
+	// The owner is resolved even in mock mode when a service ID is
+	// configured, so rendered rules (and tests) carry the same shape as
+	// production rules.
+	icmOwner := Owner{}
+	if config.ICMServiceID != "" {
+		icmOwner, err = ParseOwnerID(config.ICMServiceID)
+		if err != nil {
+			return nil, fmt.Errorf("alert suppression ICM service ID: %w", err)
+		}
 	}
 
 	pollInterval := config.PollInterval
@@ -174,12 +210,11 @@ func NewController(
 		fleetDBClient:   fleetDBClient,
 		scopes:          scopes,
 		promRuleGroupRG: config.PromRuleGroupRG,
-		aprRG:           config.AprRG,
 		subscription:    subscription,
-		aprClient:       apr,
+		icmMode:         mode,
+		icmOwner:        icmOwner,
+		asrClient:       asrClient,
 		promRuleGroups:  ruleGroups,
-		azureCred:       credential,
-		azureOpts:       clientOptions,
 		clock:           clock.RealClock{},
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
@@ -239,7 +274,7 @@ func (c *Controller) Run(ctx context.Context) {
 		"pollInterval", c.pollInterval,
 		"retireAfter", c.retireAfter,
 		"promRuleGroupRG", c.promRuleGroupRG,
-		"aprRG", c.aprRG,
+		"icmMode", c.icmMode,
 		"scopes", len(c.scopes),
 	)
 
@@ -323,19 +358,19 @@ func (c *Controller) runTask(task string, fn func() error) error {
 	return err
 }
 
-// renderedAPRCounters accumulates a reconcile pass's gauge contributions.
-type renderedAPRCounters struct {
-	// present tracks the names of the controller's alert processing rules
-	// that exist in the resource group.
+// renderedASRCounters accumulates a reconcile pass's gauge contributions.
+type renderedASRCounters struct {
+	// present tracks the names of the controller's rendered rules that
+	// exist in the suppression mechanism.
 	present map[string]struct{}
 	// stuck counts rendered rules that could not be deleted.
 	stuck int
 }
 
-func (p *renderedAPRCounters) created(name string) { p.present[name] = struct{}{} }
-func (p *renderedAPRCounters) deleted(name string) { delete(p.present, name) }
+func (p *renderedASRCounters) created(name string) { p.present[name] = struct{}{} }
+func (p *renderedASRCounters) deleted(name string) { delete(p.present, name) }
 
-func (p *renderedAPRCounters) publish(c *Controller) {
+func (p *renderedASRCounters) publish(c *Controller) {
 	actualRules.WithLabelValues(Mechanism, c.subscription).Set(float64(len(p.present)))
 	stuckRules.WithLabelValues(Mechanism, c.subscription).Set(float64(p.stuck))
 }
@@ -344,14 +379,16 @@ func (p *renderedAPRCounters) publish(c *Controller) {
 // rule groups for one scope.
 type upstreamPromGroupRules map[string]string
 
-// aprRenderState is one reconcile pass's view of the controller's rendered alert
-// processing rules.
-type aprRenderState struct {
-	// actual is the list returned from the aprRG.
-	actual map[string]armalertprocessingrules.AlertProcessingRule
+// asrRenderState is one reconcile pass's view of the controller's rendered
+// ICM suppression rules.
+type asrRenderState struct {
+	// actual is the controller-owned rules returned from the ICM API,
+	// keyed by rule name.
+	actual map[string]SuppressionRule
 	// ownedByEntry indexes actual by the owning catalog entry's identity.
 	ownedByEntry map[ownershipKey][]string
-	// claimed are the accumulated desired apr calculated during a reconcile pass.
+	// claimed are the accumulated desired rule names calculated during a
+	// reconcile pass.
 	claimed map[string]struct{}
 }
 
@@ -362,12 +399,12 @@ func ownershipOf(scope, alertRuleName string) ownershipKey {
 	return ownershipKey{strings.ToLower(scope), strings.ToLower(alertRuleName)}
 }
 
-// owned returns the names of the rendered apr the catalog entry owns.
-func (s *aprRenderState) owned(scope, alertRuleName string) []string {
+// owned returns the names of the rendered rules the catalog entry owns.
+func (s *asrRenderState) owned(scope, alertRuleName string) []string {
 	return s.ownedByEntry[ownershipOf(scope, alertRuleName)]
 }
 
-func (s *aprRenderState) claim(names ...string) {
+func (s *asrRenderState) claim(names ...string) {
 	for _, name := range names {
 		s.claimed[name] = struct{}{}
 	}
@@ -378,14 +415,14 @@ func (s *aprRenderState) claim(names ...string) {
 // First, state is retrieved from three sources:
 // 1. Prometheus rule group alert rules in the promRuleGroupRG.
 // 2. AlertRuleCatalogEntry documents from cosmosdb.
-// 3. Alert processing rules from the aprRG.
+// 3. ICM suppression rules from the suppression rule client.
 //
 // If state retrieval fails at any point the reconcile pass is abandonded.
 //
 // Once state is retrieved the following operations are performed:
 // 1. Create AlertRuleCatalogEntry documents for new prometheus alert rules.
 // 2. Calculate and persist desired state for each AlertRuleCatalogEntry.
-// 3. Cleanup orphanced alert processing rules and publish metrics.
+// 3. Cleanup orphaned suppression rules and publish metrics.
 func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 	now := c.clock.Now()
 
@@ -412,10 +449,10 @@ func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 		catalogs[scope.name] = entries
 	}
 
-	// Retrieve alert processing rule actual state.
-	aprs, err := c.aprClient.listByResourceGroup(ctx, c.aprRG)
+	// Retrieve suppression rule actual state.
+	asrs, err := c.asrClient.listByService(ctx)
 	if err != nil {
-		return fmt.Errorf("listing alert processing rules: %w", err)
+		return fmt.Errorf("listing ICM suppression rules: %w", err)
 	}
 
 	// All inputs are gathered. Create catalog entries for new alert rules.
@@ -423,19 +460,22 @@ func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 		errs = append(errs, c.catalogNewRules(ctx, logger, scope.name, catalogs[scope.name], promGroupRules[scope.name])...)
 	}
 
-	aprRenderState := &aprRenderState{
-		actual:       make(map[string]armalertprocessingrules.AlertProcessingRule),
+	asrRenderState := &asrRenderState{
+		actual:       make(map[string]SuppressionRule),
 		claimed:      make(map[string]struct{}),
 		ownedByEntry: make(map[ownershipKey][]string),
 	}
-	aprCounters := &renderedAPRCounters{present: make(map[string]struct{})}
-	for _, rule := range aprs {
-		if rule.Name != nil && IsOwnedAPR(rule) {
-			aprRenderState.actual[*rule.Name] = rule
-			key := ownershipOf(deref(rule.Tags[scopeTagKey]), deref(rule.Tags[alertRuleTagKey]))
-			aprRenderState.ownedByEntry[key] = append(aprRenderState.ownedByEntry[key], *rule.Name)
-			aprCounters.created(*rule.Name)
+	asrCounters := &renderedASRCounters{present: make(map[string]struct{})}
+	for _, rule := range asrs {
+		if !IsOwnedASR(rule) {
+			continue
 		}
+		asrRenderState.actual[rule.Name] = rule
+		if scope, alertRuleName, ok := parseOwnership(rule.Description); ok {
+			key := ownershipOf(scope, alertRuleName)
+			asrRenderState.ownedByEntry[key] = append(asrRenderState.ownedByEntry[key], rule.Name)
+		}
+		asrCounters.created(rule.Name)
 	}
 
 	for _, scope := range c.scopes {
@@ -454,8 +494,8 @@ func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 		for _, entry := range entries {
 			if err := validateCatalogEntry(scope.name, entry); err != nil {
 				logger.Error(err, "Skipping malformed catalog entry", "scope", scope.name, "resourceID", entry.ResourceID.String())
-				// Make sure we don't treat any associated APR resources as orphans.
-				aprRenderState.claim(aprRenderState.owned(entry.Status.Scope, entry.Status.AlertRuleName)...)
+				// Make sure we don't treat any associated rules as orphans.
+				asrRenderState.claim(asrRenderState.owned(entry.Status.Scope, entry.Status.AlertRuleName)...)
 				// The entry is never converged, so its suppression window
 				// series would never be cleaned up; drop it here instead.
 				publishSuppressionMetrics(entry.Status.Scope, entry.Status.AlertRuleName, nil, now)
@@ -475,21 +515,21 @@ func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 				logger.Info("Alert rule missing upstream, retiring after the grace period unless it returns",
 					"scope", scope.name, "alertRuleName", entry.Status.AlertRuleName, "retireAfter", c.retireAfter)
 			case now.Sub(missingSince.Time) >= c.retireAfter:
-				if err := c.retireEntry(ctx, logger, entry, aprRenderState, aprCounters); err != nil {
+				if err := c.retireEntry(ctx, logger, entry, asrRenderState, asrCounters); err != nil {
 					errs = append(errs, fmt.Errorf("retiring catalog entry %q: %w", entry.ResourceID.String(), err))
 				}
 				continue
 			}
 
-			aprRenderState.claim(aprRenderState.owned(entry.Status.Scope, entry.Status.AlertRuleName)...)
-			if err := c.convergeEntry(ctx, logger, entry, missingSince, actualRuleName, aprRenderState, aprCounters); err != nil {
+			asrRenderState.claim(asrRenderState.owned(entry.Status.Scope, entry.Status.AlertRuleName)...)
+			if err := c.convergeEntry(ctx, logger, entry, missingSince, actualRuleName, asrRenderState, asrCounters); err != nil {
 				errs = append(errs, fmt.Errorf("reconciling catalog entry %q: %w", entry.ResourceID.String(), err))
 			}
 		}
 	}
 
-	errs = append(errs, c.removeOrphanAPRs(ctx, logger, aprRenderState, aprCounters)...)
-	aprCounters.publish(c)
+	errs = append(errs, c.removeOrphanRules(ctx, logger, asrRenderState, asrCounters)...)
+	asrCounters.publish(c)
 	return errors.Join(errs...)
 }
 
@@ -633,13 +673,13 @@ func (c *Controller) getCatalogEntries(ctx context.Context, scope string) ([]*fl
 // retireEntry cleans up state for an AlertRuleCatalogEntry that no longer
 // has a matching prom group rule (e.g. the upstream rule was deleted as
 // part of a deployment).
-func (c *Controller) retireEntry(ctx context.Context, logger logr.Logger, entry *fleetapi.AlertRuleCatalogEntry, state *aprRenderState, counters *renderedAPRCounters) error {
+func (c *Controller) retireEntry(ctx context.Context, logger logr.Logger, entry *fleetapi.AlertRuleCatalogEntry, state *asrRenderState, counters *renderedASRCounters) error {
 	logger.Info("Alert rule missing upstream past the grace period, retiring catalog entry",
 		"scope", entry.Status.Scope, "alertRuleName", entry.Status.AlertRuleName)
 
 	names := state.owned(entry.Status.Scope, entry.Status.AlertRuleName)
 	state.claim(names...)
-	if err := c.deleteAPRs(ctx, names, counters); err != nil {
+	if err := c.deleteASRs(ctx, state, names, counters); err != nil {
 		return fmt.Errorf("deleting rendered rules: %w", err)
 	}
 	if err := c.fleetDBClient.AlertRuleCatalogEntries(entry.Status.Scope).Delete(ctx, entry.ResourceID.Name); err != nil {
@@ -650,28 +690,27 @@ func (c *Controller) retireEntry(ctx context.Context, logger logr.Logger, entry 
 }
 
 // convergeEntry renders one entry's current suppression declaration into
-// actual alert processing rule resources.
+// actual ICM suppression rules.
 //
 // Rules are created when an operator has set a suppression on a rule and
-// the end of the suppression's window is in the future.  This means rules
-// are created as soon as the suppression is applied.
+// the end of the suppression's window is in the future. This means rules
+// are created as soon as the suppression is applied, carrying the window
+// as their effective time so ICM enforces both bounds.
 //
 // Rules are deleted when:
 // 1. The operator cleared the suppresson on an alert rule.
 // 2. The end of a suppression's window is in the past.
 //
-// Note that alert processing rules have a limit of 5 filter values. Greater
-// than 5 filter values requires sharding the suppression amongst multiple
-// alert processing rules. This means that suppressions can also be created
-// when filters are added, or deleted when filters are removed.
+// The ICM API does not support updating a rule's effective times, so a
+// drifted rule (changed window, filters, or metadata) is deleted and
+// re-created; the API's rule cache means the brief gap is not observable.
 //
 // Desired state for existing rules is hashed and checked against actual
-// on every pass, updating the alert processing rule resource if there's
-// a change.
+// on every pass.
 //
 // Finally the ObservedGeneration is updated and the catalog entry is
 // persisted to cosmosdb.
-func (c *Controller) convergeEntry(ctx context.Context, logger logr.Logger, entry *fleetapi.AlertRuleCatalogEntry, missingSince *metav1.Time, actualRuleName string, state *aprRenderState, counters *renderedAPRCounters) error {
+func (c *Controller) convergeEntry(ctx context.Context, logger logr.Logger, entry *fleetapi.AlertRuleCatalogEntry, missingSince *metav1.Time, actualRuleName string, state *asrRenderState, counters *renderedASRCounters) error {
 	updated := entry.DeepCopy()
 	updated.Status.MissingSince = missingSince
 	scope, alertRuleName := entry.Status.Scope, entry.Status.AlertRuleName
@@ -692,89 +731,101 @@ func (c *Controller) convergeEntry(ctx context.Context, logger logr.Logger, entr
 
 	switch {
 	case suppression == nil:
-		// Cleared: remove the entry's rendered rules, per the Azure listing.
-		if err := c.deleteAPRs(ctx, state.owned(scope, alertRuleName), counters); err != nil {
+		// Cleared: remove the entry's rendered rules, per the ICM listing.
+		if err := c.deleteASRs(ctx, state, state.owned(scope, alertRuleName), counters); err != nil {
 			return fmt.Errorf("deleting rendered rules: %w", err)
 		}
-		updated.Status.RenderedAPRs = nil
+		updated.Status.RenderedRules = nil
 		setRenderedCondition(updated, c.clock.Now(), metav1.ConditionFalse, "NotDeclared",
 			"No suppression is declared for the alert rule.")
 
-	case WindowEnded(c.clock.Now(), suppression.End.Time):
-		if err := c.deleteAPRs(ctx, state.owned(scope, alertRuleName), counters); err != nil {
+	case !ValidateSuppressionWindow(suppression):
+		// The declared window violates the ICM API's minimum rule
+		// duration; it cannot be rendered. The Admin API rejects such
+		// declarations, so this is defensive.
+		if err := c.deleteASRs(ctx, state, state.owned(scope, alertRuleName), counters); err != nil {
 			return fmt.Errorf("deleting rendered rules: %w", err)
 		}
-		updated.Status.RenderedAPRs = nil
+		updated.Status.RenderedRules = nil
+		setRenderedCondition(updated, c.clock.Now(), metav1.ConditionFalse, "WindowTooShort",
+			"The suppression window is shorter than the ICM minimum of five minutes.")
+
+	case WindowEnded(c.clock.Now(), suppression.End.Time):
+		if err := c.deleteASRs(ctx, state, state.owned(scope, alertRuleName), counters); err != nil {
+			return fmt.Errorf("deleting rendered rules: %w", err)
+		}
+		updated.Status.RenderedRules = nil
 		setRenderedCondition(updated, c.clock.Now(), metav1.ConditionFalse, "WindowEnded",
-			"Suppression window has ended; no alert processing rules are rendered.")
+			"Suppression window has ended; no suppression rules are rendered.")
 
 	default:
-		amwResourceID := c.amwForScope(scope)
-		if amwResourceID == "" {
-			// The scope was deconfigured after the suppression was
-			// written. Only configured scopes are listed, so this is
-			// defensive; leave the entry dirty.
-			logger.Info("Suppressing scope is no longer configured, skipping entry",
-				"scope", scope, "alertRuleName", alertRuleName)
-			return nil
-		}
-		desired := DesiredAPRRules(scope, alertRuleName, suppression, amwResourceID)
+		desired := DesiredASRules(scope, alertRuleName, suppression, c.icmOwner)
 		for name := range desired {
 			state.claim(name)
 		}
-		rendered, converged, err := c.renderAPRs(ctx, desired, state, counters)
+		rendered, converged, err := c.renderASRs(ctx, desired, state, counters)
 		if err != nil || !converged {
 			failed := entry.DeepCopy()
 			failed.Status.MissingSince = missingSince
 			failed.Status.AlertRuleName = alertRuleName
 			setRenderedCondition(failed, c.clock.Now(), metav1.ConditionFalse, "RenderFailed",
-				"Rendering the suppression into alert processing rules failed.")
+				"Rendering the suppression into ICM suppression rules failed.")
 			if persistErr := c.persistCatalogEntry(ctx, logger, entry, failed); persistErr != nil {
 				logger.Error(persistErr, "Failed to report render failure on the catalog entry",
 					"scope", scope, "alertRuleName", alertRuleName)
 			}
 			if err != nil {
-				return fmt.Errorf("rendering alert processing rules: %w", err)
+				return fmt.Errorf("rendering suppression rules: %w", err)
 			}
-			return errors.New("rendered alert processing rules do not match the desired state")
+			return errors.New("rendered suppression rules do not match the desired state")
 		}
-		// Removing filters from a suppression can result in fewer desired
-		// alert processing rules, which are deleted here.
+		// Removing filters from a suppression results in fewer desired
+		// rules (one per filter value), which are deleted here.
 		var stale []string
 		for _, name := range state.owned(scope, alertRuleName) {
 			if _, ok := desired[name]; !ok {
 				stale = append(stale, name)
 			}
 		}
-		if err := c.deleteAPRs(ctx, stale, counters); err != nil {
+		if err := c.deleteASRs(ctx, state, stale, counters); err != nil {
 			return fmt.Errorf("deleting stale rendered rules: %w", err)
 		}
-		updated.Status.RenderedAPRs = rendered
+		updated.Status.RenderedRules = rendered
 		setRenderedCondition(updated, c.clock.Now(), metav1.ConditionTrue, "Rendered",
-			"Suppression is rendered into alert processing rules, which enforce its window.")
+			"Suppression is rendered into ICM suppression rules, which enforce its window.")
 	}
 
 	updated.Status.ObservedGeneration = entry.Generation
 	return c.persistCatalogEntry(ctx, logger, entry, updated)
 }
 
-func (c *Controller) renderAPRs(ctx context.Context, desired map[string]armalertprocessingrules.AlertProcessingRule, state *aprRenderState, counters *renderedAPRCounters) (names []string, converged bool, err error) {
+func (c *Controller) renderASRs(ctx context.Context, desired map[string]SuppressionRule, state *asrRenderState, counters *renderedASRCounters) (names []string, converged bool, err error) {
 	names = make([]string, 0, len(desired))
 	converged = true
 	var errs []error
 	for name, want := range desired {
 		names = append(names, name)
-		if actual, ok := state.actual[name]; ok && APRConfigHash(actual) == APRConfigHash(want) {
+		if actual, ok := state.actual[name]; ok && ASRConfigHash(actual) == ASRConfigHash(want) {
 			continue
 		}
-		created, createErr := c.aprClient.createOrUpdate(ctx, c.aprRG, want)
+		// The ICM API cannot update a rule's effective times, so a
+		// drifted rule is deleted and re-created rather than updated.
+		if actual, ok := state.actual[name]; ok {
+			if delErr := c.asrClient.delete(ctx, actual.ID); delErr != nil {
+				errs = append(errs, fmt.Errorf("deleting drifted suppression rule %q: %w", name, delErr))
+				converged = false
+				continue
+			}
+			counters.deleted(name)
+		}
+		created, createErr := c.asrClient.create(ctx, want)
 		if createErr != nil {
-			errs = append(errs, fmt.Errorf("rendering alert processing rule %q: %w", name, createErr))
+			errs = append(errs, fmt.Errorf("rendering suppression rule %q: %w", name, createErr))
 			converged = false
 			continue
 		}
 		counters.created(name)
-		if APRConfigHash(created) != APRConfigHash(want) {
+		if ASRConfigHash(created) != ASRConfigHash(want) {
 			converged = false
 		}
 	}
@@ -782,13 +833,17 @@ func (c *Controller) renderAPRs(ctx context.Context, desired map[string]armalert
 	return names, converged, errors.Join(errs...)
 }
 
-func (c *Controller) deleteAPRs(ctx context.Context, names []string, counters *renderedAPRCounters) error {
+func (c *Controller) deleteASRs(ctx context.Context, state *asrRenderState, names []string, counters *renderedASRCounters) error {
 	var errs []error
 	for _, name := range names {
-		err := c.aprClient.delete(ctx, c.aprRG, name)
-		if err != nil {
+		actual, ok := state.actual[name]
+		if !ok {
+			// The rule does not exist; the desired state already holds.
+			continue
+		}
+		if err := c.asrClient.delete(ctx, actual.ID); err != nil {
 			counters.stuck++
-			errs = append(errs, fmt.Errorf("deleting alert processing rule %q: %w", name, err))
+			errs = append(errs, fmt.Errorf("deleting suppression rule %q: %w", name, err))
 			continue
 		}
 		counters.deleted(name)
@@ -796,29 +851,26 @@ func (c *Controller) deleteAPRs(ctx context.Context, names []string, counters *r
 	return errors.Join(errs...)
 }
 
-// removeOrphanAPRs deletes the controller's rendered alert processing
-// rules that no surviving catalog entry claims. This should not happen
-// except for AlertRuleCatalogEntry documents deleted out-of-band.
-func (c *Controller) removeOrphanAPRs(ctx context.Context, logger logr.Logger, state *aprRenderState, counters *renderedAPRCounters) []error {
+// removeOrphanRules deletes the controller's rendered suppression rules
+// that no surviving catalog entry claims. This should not happen except
+// for AlertRuleCatalogEntry documents deleted out-of-band.
+func (c *Controller) removeOrphanRules(ctx context.Context, logger logr.Logger, state *asrRenderState, counters *renderedASRCounters) []error {
 	var errs []error
-	for name := range state.actual {
+	for name, rule := range state.actual {
 		if _, ok := state.claimed[name]; ok {
 			continue
 		}
-		if err := c.aprClient.delete(ctx, c.aprRG, name); err != nil {
+		if err := c.asrClient.delete(ctx, rule.ID); err != nil {
 			counters.stuck++
-			errs = append(errs, fmt.Errorf("deleting orphaned alert processing rule %q: %w", name, err))
+			errs = append(errs, fmt.Errorf("deleting orphaned suppression rule %q: %w", name, err))
 			continue
 		}
 		counters.deleted(name)
-		logger.Info("Deleted orphaned alert processing rule", "rule", name)
+		logger.Info("Deleted orphaned suppression rule", "rule", name)
 	}
 	return errs
 }
 
-// scopeForRuleGroup returns the rule group's AMW scope. A Prometheus rule
-// group targets exactly one workspace, so at most one configured scope
-// can match.
 func (c *Controller) scopeForRuleGroup(group armprometheusrulegroups.PrometheusRuleGroupResource) string {
 	for _, scopeID := range group.Properties.Scopes {
 		if scopeID == nil {
@@ -828,15 +880,6 @@ func (c *Controller) scopeForRuleGroup(group armprometheusrulegroups.PrometheusR
 			if strings.EqualFold(scope.amwResourceID, *scopeID) {
 				return scope.name
 			}
-		}
-	}
-	return ""
-}
-
-func (c *Controller) amwForScope(scope string) string {
-	for _, s := range c.scopes {
-		if s.name == scope {
-			return s.amwResourceID
 		}
 	}
 	return ""

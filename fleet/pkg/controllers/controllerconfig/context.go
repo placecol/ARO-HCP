@@ -46,7 +46,10 @@ type ControllerContext struct {
 	AlertSupRetireAfter     time.Duration
 	AlertSupScopes          map[string]string
 	AlertSupPromRuleGroupRG string
-	AlertSupAprRG           string
+	AlertSupICMMode         string
+	AlertSupICMServiceID    string
+	AlertSupICMBaseURL      string
+	AlertSupICMAuthToken    string
 
 	FleetInformers                      fleetinformers.FleetInformers
 	UnionKubeApplierInformers           *unionkubeapplierinformers.UnionKubeApplierInformers

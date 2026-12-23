@@ -677,7 +677,7 @@ type AlertRule struct {
 	AlertRuleName string                `json:"alertRuleName"`
 	Generation    int64                 `json:"generation"`
 	Suppression   *AlertRuleSuppression `json:"suppression"`
-	RenderedAPRs  []string              `json:"renderedAPRs,omitempty"`
+	RenderedRules []string              `json:"renderedRules,omitempty"`
 	MissingSince  string                `json:"missingSince,omitempty"`
 	Conditions    []metav1.Condition    `json:"conditions,omitempty"`
 }

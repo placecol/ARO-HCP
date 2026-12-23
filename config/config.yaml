@@ -27,12 +27,6 @@ defaults:
   environmentName: "{{ .ctx.environment }}"
   region: "{{ .ctx.region }}"
   regionRG: "{{ .ctx.region }}-shared-resources"
-  # Dedicated regional resource group for alert processing rules rendered by
-  # the fleet controller-manager's alert suppression controller. Keeping
-  # these resources out of the shared regional resource group limits the
-  # blast radius of the controller's Monitoring Contributor grant and keeps
-  # the rendered rule set enumerable on its own.
-  aprRG: "{{ .ctx.region }}-apr"
   cloud: "{{ .ev2.cloudName }}"
   azureRegionAvailabilityZoneCount: {{ .ev2.availabilityZoneLiveCount }}
   keyVaultDNSSuffix: "{{ .ev2.keyVault.domainNameSuffix }}"
@@ -962,6 +956,18 @@ defaults:
     alertSuppression:
       pollInterval: 30s
       retireAfter: 2h
+      # The ICM suppression rule API is the suppression actual state. The
+      # service ID is the ICM service (numeric or public ID) the rendered
+      # suppression rules belong to; the fleet managed identity carries the
+      # ICM suppression rule management role on that service.
+      # TODO(ARO-30656): fill in the ARO-HCP ICM service ID before
+      # deploying outside dev environments.
+      icmServiceId: ""
+      icmBaseUrl: "https://api.icm.microsoft.com"
+      # Dev, int, and personal environments cannot reach the ICM
+      # suppression rule API; they run the controller against its in-memory
+      # mock rule store instead. Environments override this to "mock".
+      icmMode: "icm"
   # Admin API
   adminApi:
     audit:
@@ -1366,7 +1372,6 @@ clouds:
           enabled: true
           environmentName: "dev"
       regionRG: hcp-underlay-{{ .ctx.environment }}-{{ .ctx.regionShort }}
-      aprRG: hcp-underlay-{{ .ctx.environment }}-{{ .ctx.regionShort }}-apr
       global:
         rg: global
         subscription:
@@ -1634,7 +1639,6 @@ clouds:
         # this is the integrated DEV environment
         defaults:
           regionRG: hcp-underlay-{{ .ctx.environment }}-{{ .ctx.region }}
-          aprRG: hcp-underlay-{{ .ctx.environment }}-{{ .ctx.region }}-apr
           mgmt:
             aks:
               systemAgentPool:
@@ -1676,9 +1680,11 @@ clouds:
           fleet:
             # Short retirement grace period so the alert suppression e2e
             # test sees catalog entries of deleted alert rules retired
-            # promptly.
+            # promptly. Dev environments cannot reach the ICM suppression
+            # rule API, so the controller manages mock rules in memory.
             alertSuppression:
               retireAfter: 2m
+              icmMode: mock
       pers:
         # Regional overrides
         regions:
@@ -1776,9 +1782,11 @@ clouds:
               profile: "development"
             # Short retirement grace period so the alert suppression e2e
             # test sees catalog entries of deleted alert rules retired
-            # promptly.
+            # promptly. Dev environments cannot reach the ICM suppression
+            # rule API, so the controller manages mock rules in memory.
             alertSuppression:
               retireAfter: 2m
+              icmMode: mock
       perf:
         defaults:
           kusto:
@@ -1916,9 +1924,11 @@ clouds:
               profile: "ci"
             # Short retirement grace period so the alert suppression e2e
             # test sees catalog entries of deleted alert rules retired
-            # promptly.
+            # promptly. Dev environments cannot reach the ICM suppression
+            # rule API, so the controller manages mock rules in memory.
             alertSuppression:
               retireAfter: 2m
+              icmMode: mock
       ci01:
         # prow infra shard1 - deploys into "ARO HCP E2E Infrastructure" subscription
         defaults:
@@ -2025,9 +2035,11 @@ clouds:
               profile: "ci"
             # Short retirement grace period so the alert suppression e2e
             # test sees catalog entries of deleted alert rules retired
-            # promptly.
+            # promptly. Dev environments cannot reach the ICM suppression
+            # rule API, so the controller manages mock rules in memory.
             alertSuppression:
               retireAfter: 2m
+              icmMode: mock
       ci02:
         # prow upgrade infra - deploys into "ARO HCP E2E Infrastructure" subscription
         # Sized for 6 concurrent HCPs
@@ -2131,6 +2143,8 @@ clouds:
               profile: "ci"
             # Short retirement grace period so the alert suppression e2e
             # test sees catalog entries of deleted alert rules retired
-            # promptly.
+            # promptly. Dev environments cannot reach the ICM suppression
+            # rule API, so the controller manages mock rules in memory.
             alertSuppression:
               retireAfter: 2m
+              icmMode: mock

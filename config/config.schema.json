@@ -1748,11 +1748,27 @@
             "retireAfter": {
               "type": "string",
               "description": "How long an alert rule must be missing upstream before the alert suppression controller retires its catalog entry and the suppression declared on it. Go duration format (e.g. 2h, 2m)."
+            },
+            "icmMode": {
+              "type": "string",
+              "enum": ["icm", "mock"],
+              "description": "Alert suppression actual-state backend: 'icm' renders into the ICM suppression rule API, 'mock' renders into the controller's in-memory rule store (for environments where ICM is unavailable, e.g. dev and int)."
+            },
+            "icmServiceId": {
+              "type": "string",
+              "description": "ICM service (numeric or public GUID) owning the rendered suppression rules. Required in icm mode."
+            },
+            "icmBaseUrl": {
+              "type": "string",
+              "description": "Base URL of the ICM suppression rule API. Required in icm mode."
             }
           },
           "required": [
             "pollInterval",
-            "retireAfter"
+            "retireAfter",
+            "icmMode",
+            "icmServiceId",
+            "icmBaseUrl"
           ]
         }
       },
@@ -3876,10 +3892,6 @@
     "regionRG": {
       "$ref": "#/definitions/resourceGroupName"
     },
-    "aprRG": {
-      "$ref": "#/definitions/resourceGroupName",
-      "description": "Dedicated regional resource group for alert processing rules rendered by the fleet alert suppression controller."
-    },
     "serviceKeyVault": {
       "type": "object",
       "properties": {
@@ -4200,7 +4212,6 @@
     "oidc",
     "region",
     "regionRG",
-    "aprRG",
     "serviceKeyVault",
     "serviceTreeId",
     "sessiongate",
