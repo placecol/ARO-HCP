@@ -153,7 +153,7 @@ spec:
         - "--alert-suppression-icm-mode"
         - "mock"
         - "--alert-suppression-icm-service-id"
-        - ""
+        - "25741"
         - "--alert-suppression-icm-base-url"
         - "https://api.icm.microsoft.com"
         - "--nodepool-profile"

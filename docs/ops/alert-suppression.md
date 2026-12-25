@@ -63,6 +63,30 @@ and the token expires, so it is only suitable for interactive testing.
 Pair it with `--alert-suppression-icm-mode=icm`, a service ID, and the
 ICM base URL.
 
+### Running the controller locally (personal dev)
+
+`make -C fleet local-run` assembles the controller's flags from the
+rendered personal dev config (`fleet/Env.mk` via the templatize
+machinery) plus `az` CLI lookups for the CosmosDB document endpoint and
+the Azure Monitor Workspace resource IDs — no hand-typed flags. It
+authenticates to CosmosDB with your `az login` (the same pattern as the
+local cluster service). Typical invocation on a VPN-attached machine:
+
+```bash
+az account set --subscription <personal dev subscription>
+export ALERT_SUPPRESSION_ICM_AUTH_TOKEN=<ICM UI user token>
+make -C fleet local-run ALERT_SUPPRESSION_ICM_MODE=icm
+```
+
+The ICM service ID (25741) comes from the rendered config; override it
+with `ALERT_SUPPRESSION_ICM_SERVICE_ID=...` only if it changes.
+
+Note: the local process runs with `--leader-election-disabled` (the
+development escape hatch that skips the in-cluster kubeconfig requirement
+and the lease), so it must be the only writer — scale down the deployed
+controller-manager (`kubectl -n fleet scale deploy/fleet --replicas=0`)
+while testing.
+
 ## Usage
 
 Suppressions are addressed by their scope (the Azure Monitor Workspace the

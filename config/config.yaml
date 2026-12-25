@@ -960,9 +960,7 @@ defaults:
       # service ID is the ICM service (numeric or public ID) the rendered
       # suppression rules belong to; the fleet managed identity carries the
       # ICM suppression rule management role on that service.
-      # TODO(ARO-30656): fill in the ARO-HCP ICM service ID before
-      # deploying outside dev environments.
-      icmServiceId: ""
+      icmServiceId: "25741"
       icmBaseUrl: "https://api.icm.microsoft.com"
       # Dev, int, and personal environments cannot reach the ICM
       # suppression rule API; they run the controller against its in-memory

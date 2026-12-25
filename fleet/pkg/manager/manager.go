@@ -55,7 +55,10 @@ const (
 )
 
 // Manager is the fleet controller manager. It runs informers, leader election,
-// and the fleet controllers.
+// and the fleet controllers. A nil LeaderElectionLock disables leader
+// election (the development escape hatch for local processes with no
+// in-cluster kubeconfig): the manager runs the controllers directly and
+// assumes it is the only writer.
 type Manager struct {
 	FleetDBClient           fleetcosmosstorage.FleetDBClient
 	ClustersServiceClient   ocm.ClusterServiceClientSpec
@@ -90,6 +93,11 @@ func (m *Manager) Run(ctx context.Context) error {
 	defer cancel(fmt.Errorf("Run returned"))
 
 	electionChecker := leaderelection.NewLeaderHealthzAdaptor(healthzAdaptorTimeout)
+	if m.LeaderElectionLock == nil {
+		// No leader election: no lease to watch, so the readiness check
+		// has nothing to report. Serve healthy unconditionally.
+		electionChecker = nil
+	}
 
 	var (
 		mu   sync.Mutex
@@ -134,10 +142,16 @@ func (m *Manager) Run(ctx context.Context) error {
 
 	wg.Add(1)
 	go func() {
-		defer cancel(fmt.Errorf("leader election exited"))
+		defer cancel(fmt.Errorf("controller runner exited"))
 		defer wg.Done()
 		defer utilruntime.HandleCrash()
-		if err := m.runControllersUnderLeaderElection(ctx, electionChecker); err != nil {
+		var err error
+		if m.LeaderElectionLock == nil {
+			err = m.runControllers(ctx)
+		} else {
+			err = m.runControllersUnderLeaderElection(ctx, electionChecker)
+		}
+		if err != nil {
 			mu.Lock()
 			errs = append(errs, err)
 			mu.Unlock()
@@ -156,7 +170,13 @@ func (m *Manager) healthHandler(ctx context.Context, electionChecker *leaderelec
 	})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if err := electionChecker.Check(r); err != nil {
+		// electionChecker is nil when leader election is disabled (local
+		// development): serve healthy unconditionally.
+		var err error
+		if electionChecker != nil {
+			err = electionChecker.Check(r)
+		}
+		if err != nil {
 			logger.V(1).Info("readiness probe failed", "error", err)
 			http.Error(w, "lease not renewed", http.StatusServiceUnavailable)
 			healthGauge.Set(0)
@@ -186,6 +206,28 @@ func (m *Manager) healthHandler(ctx context.Context, electionChecker *leaderelec
 	})
 
 	return mux
+}
+
+// runControllers runs the controllers directly, without leader election:
+// the development escape hatch for a Manager built with a nil
+// LeaderElectionLock (a local process with no in-cluster kubeconfig). The
+// instance assumes it is the only writer — never run two managers this way
+// against the same database.
+func (m *Manager) runControllers(ctx context.Context) error {
+	logger := utils.LoggerFromContext(ctx)
+	logger.Info("leader election is disabled; running as the sole controller instance")
+
+	controllerContext := m.newControllerContext(ctx)
+	controllers, err := instantiateControllers(newControllerRegistry(), controllerContext)
+	if err != nil {
+		return err
+	}
+
+	startControllers(ctx, controllers, controllerContext.FleetInformers)
+
+	<-ctx.Done()
+	logger.Info("shutting down controllers")
+	return nil
 }
 
 func (m *Manager) runControllersUnderLeaderElection(

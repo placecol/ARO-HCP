@@ -308,7 +308,7 @@ fleet:
     pollInterval: 30s
     retireAfter: 2h
     icmMode: mock
-    icmServiceId: ""
+    icmServiceId: "25741"
     icmBaseUrl: https://api.icm.microsoft.com
   image:
     digest: ""

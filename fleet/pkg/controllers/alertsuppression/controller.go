@@ -763,7 +763,7 @@ func (c *Controller) convergeEntry(ctx context.Context, logger logr.Logger, entr
 		for name := range desired {
 			state.claim(name)
 		}
-		rendered, converged, err := c.renderASRs(ctx, desired, state, counters)
+		rendered, converged, err := c.renderASRs(ctx, logger, desired, state, counters)
 		if err != nil || !converged {
 			failed := entry.DeepCopy()
 			failed.Status.MissingSince = missingSince
@@ -799,7 +799,7 @@ func (c *Controller) convergeEntry(ctx context.Context, logger logr.Logger, entr
 	return c.persistCatalogEntry(ctx, logger, entry, updated)
 }
 
-func (c *Controller) renderASRs(ctx context.Context, desired map[string]SuppressionRule, state *asrRenderState, counters *renderedASRCounters) (names []string, converged bool, err error) {
+func (c *Controller) renderASRs(ctx context.Context, logger logr.Logger, desired map[string]SuppressionRule, state *asrRenderState, counters *renderedASRCounters) (names []string, converged bool, err error) {
 	names = make([]string, 0, len(desired))
 	converged = true
 	var errs []error
@@ -811,12 +811,15 @@ func (c *Controller) renderASRs(ctx context.Context, desired map[string]Suppress
 		// The ICM API cannot update a rule's effective times, so a
 		// drifted rule is deleted and re-created rather than updated.
 		if actual, ok := state.actual[name]; ok {
+			logger.Info("Re-rendering drifted suppression rule", "rule", name)
 			if delErr := c.asrClient.delete(ctx, actual.ID); delErr != nil {
 				errs = append(errs, fmt.Errorf("deleting drifted suppression rule %q: %w", name, delErr))
 				converged = false
 				continue
 			}
 			counters.deleted(name)
+		} else {
+			logger.Info("Rendering suppression rule", "rule", name)
 		}
 		created, createErr := c.asrClient.create(ctx, want)
 		if createErr != nil {

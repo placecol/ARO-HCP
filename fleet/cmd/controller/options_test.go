@@ -143,6 +143,12 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
+			name: "leader election can be disabled for local development",
+			modify: func(opts *RawControllerOptions) {
+				opts.LeaderElectionDisabled = true
+			},
+		},
+		{
 			name: "an invalid ICM mode is rejected",
 			modify: func(opts *RawControllerOptions) {
 				opts.AlertSupICMMode = "carrier-pigeon"

@@ -65,10 +65,15 @@ type RawControllerOptions struct {
 	CloudEnvironment string
 	Region           string
 
-	KubeNamespace        string
-	LeaderElectionID     string
-	HealthzListenAddress string
-	MetricsListenAddress string
+	KubeNamespace    string
+	LeaderElectionID string
+	// LeaderElectionDisabled is a development-only escape hatch: run the
+	// controllers directly without acquiring a leader-election lease, so
+	// the manager can run as a local process with no in-cluster
+	// kubeconfig. The instance must be the only writer.
+	LeaderElectionDisabled bool
+	HealthzListenAddress   string
+	MetricsListenAddress   string
 
 	AMWWorkspaceResourceIDs []string
 	AMWScalingPollInterval  time.Duration
@@ -107,6 +112,7 @@ func BindControllerOptions(opts *RawControllerOptions, cmd *cobra.Command) error
 	cmd.Flags().BoolVar(&opts.ClustersServiceTLSInsecure, "clusters-service-tls-insecure", opts.ClustersServiceTLSInsecure, "skip TLS verification for ClustersService")
 	cmd.Flags().StringVar(&opts.KubeNamespace, "kube-namespace", opts.KubeNamespace, "Kubernetes namespace for leader election lease")
 	cmd.Flags().StringVar(&opts.LeaderElectionID, "leader-election-id", opts.LeaderElectionID, "name of the leader election lease")
+	cmd.Flags().BoolVar(&opts.LeaderElectionDisabled, "leader-election-disabled", opts.LeaderElectionDisabled, "Development only: run the controllers directly without acquiring a leader-election lease, so the manager can run as a local process with no in-cluster kubeconfig. The instance must be the only writer; scale down any deployed fleet controller-manager sharing the same database.")
 	cmd.Flags().StringVar(&opts.HealthzListenAddress, "healthz-listen-address", opts.HealthzListenAddress, "listen address for healthz server")
 	cmd.Flags().StringVar(&opts.MetricsListenAddress, "metrics-listen-address", opts.MetricsListenAddress, "listen address for metrics server")
 	cmd.Flags().StringArrayVar(&opts.AMWWorkspaceResourceIDs, "amw-workspace-resource-id", opts.AMWWorkspaceResourceIDs, "Azure Monitor Workspace resource ID to manage ingestion limits for. Can be specified multiple times.")
@@ -320,19 +326,24 @@ func (o *ValidatedControllerOptions) Complete(ctx context.Context) (*ControllerO
 		return nil, err
 	}
 
-	kubeconfig, err := rest.InClusterConfig()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get in-cluster kubeconfig: %w", err)
-	}
+	// Leader election needs an in-cluster kubeconfig; the development
+	// escape hatch skips it and runs the controllers directly.
+	var leaderElectionLock resourcelock.Interface
+	if !o.LeaderElectionDisabled {
+		kubeconfig, err := rest.InClusterConfig()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get in-cluster kubeconfig: %w", err)
+		}
 
-	hostname, err := os.Hostname()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get hostname: %w", err)
-	}
+		hostname, err := os.Hostname()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get hostname: %w", err)
+		}
 
-	leaderElectionLock, err := manager.NewLeaderElectionLock(hostname, kubeconfig, o.KubeNamespace, o.LeaderElectionID)
-	if err != nil {
-		return nil, err
+		leaderElectionLock, err = manager.NewLeaderElectionLock(hostname, kubeconfig, o.KubeNamespace, o.LeaderElectionID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	azureCredential, err := azidentity.NewDefaultAzureCredential(&azidentity.DefaultAzureCredentialOptions{
