@@ -8,3 +8,4 @@ param databaseName = '{{ .kusto.monitoringEventsDatabase }}'
 param kustoDataConnectionName = '{{ .alertEventsEventHub.kustoDataConnectionName }}'
 param kustoEnabled = {{ .arobit.kusto.enabled }}
 param eventhubEnabled = {{ .auditLogsEventHub.enabled }}
+param personalDevKustoEnabled = {{ .kusto.personalDev.enabled }}

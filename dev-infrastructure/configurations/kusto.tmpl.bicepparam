@@ -40,3 +40,7 @@ param autoScaleMin = {{ .kusto.autoScaleMin }}
 param autoScaleMax = {{ .kusto.autoScaleMax }}
 
 param enableAutoScale = {{ .kusto.enableAutoScale }}
+
+param enableAutoStop = {{ .kusto.enableAutoStop }}
+
+param purpose = '{{ .kusto.purpose }}'

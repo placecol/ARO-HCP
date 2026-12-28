@@ -644,6 +644,55 @@ local-pers-dev-env:
 endif
 .PHONY: local-pers-dev-env
 
+#
+# Personal dev Kusto cluster management
+#
+# Manages the dedicated Kusto cluster deployed when
+# clouds.dev.environments.$(DEPLOY_ENV).defaults.kusto.personalDev.enabled is
+# set to true (see docs/personal-dev.md). The cluster name and resource group
+# are resolved from the effective configuration for the current user, so they
+# always match what `make personal-dev-env` deployed. PERS_REGION must match
+# the region the environment was deployed with.
+#
+ifeq ($(DEPLOY_ENV),$(filter $(DEPLOY_ENV),pers swft))
+PERS_REGION ?= westus3
+
+define pers-kusto-az
+	set -euo pipefail; \
+	cfg="$$($(TEMPLATIZE) inspect --config-file $(CONFIG_FILE) --deploy-env $(DEPLOY_ENV) --dev-settings-file tooling/templatize/settings.yaml --ev2-cloud public --region $(PERS_REGION) --stamp 1 --format json)"; \
+	enabled=$$(printf '%s' "$$cfg" | $(YQ) -r '.kusto.personalDev.enabled'); \
+	if [ "$$enabled" != "true" ]; then \
+		echo "kusto.personalDev.enabled is not set to true in $(CONFIG_FILE) (clouds.dev.environments.$(DEPLOY_ENV).defaults.kusto.personalDev); no personal dev Kusto cluster is deployed."; \
+		exit 1; \
+	fi; \
+	name=$$(printf '%s' "$$cfg" | $(YQ) -r '.kusto.personalDev.kustoName'); \
+	rg=$$(printf '%s' "$$cfg" | $(YQ) -r '.kusto.personalDev.rg'); \
+	echo "Kusto cluster: $$name (resource group: $$rg)"; \
+	az kusto cluster $(1) --cluster-name "$$name" --resource-group "$$rg"
+endef
+
+personal-dev-kusto-status:
+	@$(call pers-kusto-az,show --query '{name:name, state:state, uri:uri, sku:sku.name, enableAutoStop:enableAutoStop}' -o json)
+.PHONY: personal-dev-kusto-status
+
+personal-dev-kusto-start:
+	@$(call pers-kusto-az,start)
+	@$(call pers-kusto-az,show --query '{name:name, state:state, uri:uri}' -o json)
+.PHONY: personal-dev-kusto-start
+
+# Stopping releases the compute charges but keeps the data (storage charges
+# continue). Events keep accumulating on the environment's Event Hubs (7-day
+# retention) and are ingested from the consumer-group checkpoints when the
+# cluster is started again.
+personal-dev-kusto-stop:
+	@$(call pers-kusto-az,stop)
+.PHONY: personal-dev-kusto-stop
+
+else
+personal-dev-kusto-status personal-dev-kusto-start personal-dev-kusto-stop:
+	$(error personal-dev-kusto-*: DEPLOY_ENV must be set to "pers" or "swft", not "$(DEPLOY_ENV)")
+endif
+
 ifeq ($(wildcard $(YQ)),$(YQ))
 entrypoints = $(shell $(YQ) '.entrypoints[] | .identifier | sub("Microsoft.Azure.ARO.HCP.", "")' topology.yaml )
 pipelines = $(shell $(YQ) '.services[] | .. | select(key == "serviceGroup") | sub("Microsoft.Azure.ARO.HCP.", "")' topology.yaml )

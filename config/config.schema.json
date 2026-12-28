@@ -2397,6 +2397,63 @@
         "enableAutoScale": {
           "type": "boolean"
         },
+        "enableAutoStop": {
+          "type": "boolean",
+          "description": "Stop the Kusto cluster automatically when it is idle (no data ingestion and no queries) for 5 days. Azure-fixed interval, no auto-restart."
+        },
+        "purpose": {
+          "type": "string",
+          "description": "Value of the aroHCPPurpose tag on the Kusto cluster, e.g. \"logs\" for shared clusters or \"personal-dev-logs\" for personal dev clusters."
+        },
+        "personalDev": {
+          "type": "object",
+          "description": "Personal dev environment Kusto cluster. When enabled, the region pipeline deploys a dedicated low-cost cluster into the personal dev environment's regional RG and routes the EventHub-carried streams (alert events, AKS audit logs) to it instead of the shared cluster. arobit direct ingestion keeps flowing to the shared cluster.",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Deploy and route to the personal dev Kusto cluster. Off by default."
+            },
+            "rg": {
+              "type": "string",
+              "description": "Resource group for the personal dev Kusto cluster and its data connections. Must be the env's regional RG so teardown removes them together."
+            },
+            "location": {
+              "type": "string"
+            },
+            "kustoName": {
+              "type": "string",
+              "description": "Name of the personal dev Kusto cluster. Must embed the per-user unique regionShort token to be globally unique.",
+              "pattern": "^[a-z][a-z0-9-]*$",
+              "minLength": 4,
+              "maxLength": 22
+            },
+            "sku": {
+              "type": "string"
+            },
+            "tier": {
+              "type": "string"
+            },
+            "enableAutoScale": {
+              "type": "boolean"
+            },
+            "autoScaleMin": {
+              "type": "integer"
+            },
+            "autoScaleMax": {
+              "type": "integer"
+            },
+            "enableAutoStop": {
+              "type": "boolean"
+            },
+            "purpose": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "enabled"
+          ]
+        },
         "autoScaleMin": {
           "type": "integer"
         },

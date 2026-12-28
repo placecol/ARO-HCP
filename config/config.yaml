@@ -438,6 +438,9 @@ defaults:
   kusto:
     location: "{{ .ctx.region }}"
     enableAutoScale: false
+    # Stop the cluster automatically when it is idle (no data ingestion and
+    # no queries) for 5 days. Azure-fixed interval, no auto-restart.
+    enableAutoStop: false
     manageInstance: false
     autoScaleMin: 2
     autoScaleMax: 10
@@ -456,6 +459,15 @@ defaults:
     viewerIdentities: ""
     sku: ""
     tier: ""
+    # Value of the aroHCPPurpose tag on the Kusto cluster.
+    purpose: "logs"
+    # Personal dev environment Kusto cluster. When enabled, the region pipeline
+    # deploys a dedicated low-cost cluster into the personal dev environment's
+    # regional RG and routes the EventHub-carried streams (alert events and AKS
+    # audit logs) to it instead of the shared cluster. arobit direct ingestion
+    # keeps flowing to the shared cluster either way. See docs/personal-dev.md.
+    personalDev:
+      enabled: false
     costReporting:
       identityName: "kusto-cost-reporter"
   auditLogsEventHub:
@@ -1694,6 +1706,45 @@ clouds:
         defaults:
           kusto:
             manageInstance: false
+            # Personal dev Kusto cluster (EXP-01-PER-KUSTO). Set enabled to
+            # true to deploy a dedicated low-cost cluster into this env's
+            # regional RG and route the EventHub-carried streams (alert events
+            # and AKS audit logs) to it instead of the shared dev cluster.
+            # arobit service logs keep flowing to the shared cluster either
+            # way. See docs/personal-dev.md ("Personal dev Kusto cluster").
+            personalDev:
+              enabled: true
+              rg: "hcp-underlay-{{ .ctx.environment }}-{{ .ctx.regionShort }}"
+              location: "{{ .ctx.region }}"
+              # Kusto cluster names are limited to 22 characters, so this
+              # stays short: kusto-<environment>-<regionShort> (max 19 chars
+              # since regionShort is capped at 8 for personal dev envs).
+              kustoName: "kusto-{{ .ctx.environment }}-{{ .ctx.regionShort }}"
+              sku: "Dev(No SLA)_Standard_E2a_v4"
+              # ARM only accepts 'Basic' or 'Standard' for the Kusto sku tier,
+              # even for Dev(No SLA) SKUs; 'Basic' is the documented pairing.
+              tier: "Basic"
+              enableAutoScale: false
+              autoScaleMin: 1
+              autoScaleMax: 2
+              # Idle = no data ingestion AND no queries for 5 days (Azure
+              # fixed). Environments that keep emitting alerts stay warm; use
+              # `make personal-dev-kusto-stop` for deterministic cost control.
+              enableAutoStop: true
+              purpose: "personal-dev-logs"
+          auditLogsEventHub:
+            # The EventHub for a personal dev environment must live in the
+            # env's own regional RG (hcp-underlay-pers-<token>, removed with
+            # the env by the cleanup sweeper) and carry a user-unique name
+            # ({{ .ctx.regionShort }} embeds the username-derived token). The
+            # global defaults use the prod-style shared regional RG and a
+            # region-based (not user-unique) namespace, which is wrong for
+            # personal dev envs. These overrides only take effect when
+            # kusto.personalDev.enabled is true; auditLogsEventHub.enabled
+            # stays false and effective enablement is decided by that flag.
+            namespace: "hcp-{{ .ctx.environment }}-{{ .ctx.regionShort }}-auditlogs-eh"
+            rg: "hcp-underlay-{{ .ctx.environment }}-{{ .ctx.regionShort }}"
+            sku: "Standard"
           # Service Key Vault
           serviceKeyVault:
             assignNSP: false

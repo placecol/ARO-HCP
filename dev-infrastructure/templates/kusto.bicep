@@ -61,6 +61,15 @@ param autoScaleMax int
 @description('Toggle if autoscale should be enabled')
 param enableAutoScale bool
 
+@description('Stop the cluster automatically when it is idle (no data ingestion and no queries) for 5 days. Azure-fixed interval, no auto-restart. See https://learn.microsoft.com/azure/data-explorer/auto-stop-clusters')
+param enableAutoStop bool = false
+
+@description('Value of the aroHCPPurpose tag on the Kusto cluster')
+param purpose string = 'logs'
+
+@description('Deploy only the databases and tables needed by the EventHub-carried streams. See the same param on modules/logs/kusto/main.bicep for the full rationale (Kusto 50-scripts-per-cluster limit).')
+param ehStreamsOnly bool = false
+
 module kusto '../modules/logs/kusto/main.bicep' = if (manageInstance) {
   name: 'kusto-${location}'
   params: {
@@ -85,5 +94,8 @@ module kusto '../modules/logs/kusto/main.bicep' = if (manageInstance) {
     autoScaleMin: autoScaleMin
     autoScaleMax: autoScaleMax
     enableAutoScale: enableAutoScale
+    enableAutoStop: enableAutoStop
+    purpose: purpose
+    ehStreamsOnly: ehStreamsOnly
   }
 }

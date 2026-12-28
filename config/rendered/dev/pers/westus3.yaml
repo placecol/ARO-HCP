@@ -133,9 +133,9 @@ auditLogsEventHub:
   kustoConsumerGroupName: AuditLogsToKusto
   kustoDataConnectionName: pers-westus3-auditlogs
   name: aks-auditlogs
-  namespace: hcp-pers-westus3-auditlogs-eh
-  rg: westus3-shared-resources
-  sku: Premium
+  namespace: hcp-pers-usw3test-auditlogs-eh
+  rg: hcp-underlay-pers-usw3test
+  sku: Standard
 automationDryRun: false
 azureGeoShortId: us
 azureRegionAvailabilityZoneCount: 3
@@ -599,11 +599,25 @@ kusto:
   costReporting:
     identityName: kusto-cost-reporter
   enableAutoScale: true
+  enableAutoStop: false
   hostedControlPlaneLogsDatabase: HostedControlPlaneLogs
   kustoName: hcp-dev-us-2
   location: eastus2
   manageInstance: false
   monitoringEventsDatabase: MonitoringEvents
+  personalDev:
+    autoScaleMax: 2
+    autoScaleMin: 1
+    enableAutoScale: false
+    enableAutoStop: true
+    enabled: true
+    kustoName: kusto-pers-usw3test
+    location: westus3
+    purpose: personal-dev-logs
+    rg: hcp-underlay-pers-usw3test
+    sku: Dev(No SLA)_Standard_E2a_v4
+    tier: Basic
+  purpose: logs
   rg: hcp-kusto-us
   serviceLogsDatabase: ServiceLogs
   sku: Standard_E16ads_v5

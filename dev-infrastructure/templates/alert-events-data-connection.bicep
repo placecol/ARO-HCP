@@ -22,12 +22,15 @@ param kustoEnabled bool
 @description('Whether the audit logs Event Hub is enabled in this region')
 param eventhubEnabled bool
 
+@description('Whether a personal dev Kusto cluster is enabled in this region (kusto.personalDev.enabled). When true, this environment\'s Event Hub streams are consumed by its personal dev Kusto cluster (kustoPersDev service group) and no data connection may be created on the shared cluster.')
+param personalDevKustoEnabled bool = false
+
 resource kustoCluster 'Microsoft.Kusto/clusters@2024-04-13' existing = if (kustoEnabled) {
   name: kustoName
 }
 
 // Kusto Event Hub data connection for alert events
-resource kustoDataConnection 'Microsoft.Kusto/clusters/databases/dataConnections@2024-04-13' = if (kustoEnabled && eventhubEnabled) {
+resource kustoDataConnection 'Microsoft.Kusto/clusters/databases/dataConnections@2024-04-13' = if (kustoEnabled && eventhubEnabled && !personalDevKustoEnabled) {
   name: '${kustoName}/${databaseName}/${kustoDataConnectionName}'
   location: location
   kind: 'EventHub'

@@ -190,6 +190,80 @@ resourceGroups:
         resourceGroup: auditLogs
         step: auditLogsEventHub
         name: maestroMqttEventHubId
+# The kustoPersDev service group below only renders when the personal dev
+# Kusto cluster is enabled (kusto.personalDev.enabled). The conditional tags
+# are hidden in comments because some tooling (e.g. the helm param budget
+# validation in tooling/templatize) parses pipeline files as raw YAML without
+# rendering the Go templates first, so the raw file must stay valid YAML. {{ if .kusto.personalDev.enabled }}
+- name: kustoPersDev
+  # Personal dev Kusto cluster (kusto.personalDev.*): a dedicated low-cost
+  # cluster in the personal dev environment's regional RG that consumes the
+  # env's EventHub-carried streams (alert events and AKS audit logs). arobit
+  # direct ingestion keeps flowing to the shared cluster. With the flag
+  # disabled the rendered pipeline is identical to before (the flag defaults
+  # to false everywhere).
+  resourceGroup: '{{ .kusto.personalDev.rg }}'
+  subscription: '{{ .svc.subscription.key }}'
+  steps:
+  - name: cluster
+    action: ARM
+    template: templates/kusto.bicep
+    parameters: configurations/kusto-personal-dev.tmpl.bicepparam
+    deploymentLevel: ResourceGroup
+    automatedRetry:
+      errorContainsAny:
+      - "InternalServerError"
+      - "Internal server error"
+      - "500 Internal Server Error"
+      maximumRetryCount: 3
+      durationBetweenRetries: 1m
+  - name: alertEventsDataConnection
+    action: ARM
+    template: templates/kusto-personal-dev-data-connection.bicep
+    parameters: configurations/alert-events-data-connection-personal-dev.tmpl.bicepparam
+    deploymentLevel: ResourceGroup
+    dependsOn:
+    - resourceGroup: kustoPersDev
+      step: cluster
+    - resourceGroup: auditLogs
+      step: auditLogsEventHub
+    # The Kusto RP emits "Internal Server Error" (title case) wrapped in a
+    # BadInput code when a data connection is created shortly after its target
+    # cluster/database (ARM RP propagation lag, AROSLSRE-1707). Retry matching
+    # is case-sensitive, so the exact casing must be listed alongside the
+    # variants used by the shared-cluster steps.
+    automatedRetry:
+      errorContainsAny:
+      - "InternalServerError"
+      - "Internal server error"
+      - "500 Internal Server Error"
+      - "Internal Server Error"
+      maximumRetryCount: 3
+      durationBetweenRetries: 1m
+  - name: auditLogsDataConnection
+    action: ARM
+    template: templates/kusto-personal-dev-data-connection.bicep
+    parameters: configurations/audit-logs-data-connection-personal-dev.tmpl.bicepparam
+    deploymentLevel: ResourceGroup
+    dependsOn:
+    - resourceGroup: kustoPersDev
+      step: cluster
+    - resourceGroup: auditLogs
+      step: auditLogsEventHub
+    # The Kusto RP emits "Internal Server Error" (title case) wrapped in a
+    # BadInput code when a data connection is created shortly after its target
+    # cluster/database (ARM RP propagation lag, AROSLSRE-1707). Retry matching
+    # is case-sensitive, so the exact casing must be listed alongside the
+    # variants used by the shared-cluster steps.
+    automatedRetry:
+      errorContainsAny:
+      - "InternalServerError"
+      - "Internal server error"
+      - "500 Internal Server Error"
+      - "Internal Server Error"
+      maximumRetryCount: 3
+      durationBetweenRetries: 1m
+# End of the kustoPersDev conditional. {{ end }}
 - name: auditLogs
   # In most regions this will be the same as the regional RG,
   # but in dev, we want to deploy the event hub to the shared RG

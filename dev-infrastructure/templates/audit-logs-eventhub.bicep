@@ -30,6 +30,13 @@ param kustoEnabled bool = true
 
 @description('Whether the audit logs Event Hub is enabled in this region')
 param eventhubEnabled bool
+
+@description('Whether a personal dev Kusto cluster is enabled in this region (kusto.personalDev.enabled). Such an environment deploys its Event Hub into its own regional RG for its personal dev Kusto cluster even though auditLogsEventHub.enabled is false: the hub is created, but the shared cluster is neither granted Data Receiver on it nor given data connections for it.')
+param personalDevKustoEnabled bool = false
+
+// Effective Event Hub provisioning: either the regular audit-logs pipeline is
+// enabled, or the personal dev Kusto cluster needs the hub.
+var eventHubProvisioned = kustoEnabled && (eventhubEnabled || personalDevKustoEnabled)
 param maestroMqttEnabled bool
 
 @description('SKU/tier for the audit logs Event Hub namespace. Premium is not available in all regions; Standard is the fallback.')
@@ -40,7 +47,7 @@ param maestroMqttEnabled bool
 param eventHubSku string = 'Premium'
 
 // Event Hub namespace for AKS audit logs
-resource eventHubNamespace 'Microsoft.EventHub/namespaces@2024-01-01' = if (kustoEnabled && eventhubEnabled) {
+resource eventHubNamespace 'Microsoft.EventHub/namespaces@2024-01-01' = if (eventHubProvisioned) {
   name: auditLogsEventHubNamespaceName
   location: resourceGroup().location
   sku: {
@@ -115,7 +122,7 @@ resource eventHubNamespace 'Microsoft.EventHub/namespaces@2024-01-01' = if (kust
 }
 
 var eventHubDataReceiverRole = 'a638d3c7-ab3a-418d-83e6-5f17a39d4fde'
-resource eventHubDataReceiverRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (kustoEnabled && eventhubEnabled && kustoPrincipalId != '') {
+resource eventHubDataReceiverRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (eventHubProvisioned && !personalDevKustoEnabled && kustoPrincipalId != '') {
   scope: eventHubNamespace::eventHub
   name: guid(eventHubNamespace::eventHub.id, kustoPrincipalId, eventHubDataReceiverRole)
   properties: {
@@ -125,7 +132,7 @@ resource eventHubDataReceiverRoleAssignment 'Microsoft.Authorization/roleAssignm
   }
 }
 
-resource alertEventsEventHubDataReceiverRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (kustoEnabled && eventhubEnabled && kustoPrincipalId != '') {
+resource alertEventsEventHubDataReceiverRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (eventHubProvisioned && !personalDevKustoEnabled && kustoPrincipalId != '') {
   scope: eventHubNamespace::alertEventsEventHub
   name: guid(eventHubNamespace::alertEventsEventHub.id, kustoPrincipalId, eventHubDataReceiverRole)
   properties: {
@@ -135,7 +142,7 @@ resource alertEventsEventHubDataReceiverRoleAssignment 'Microsoft.Authorization/
   }
 }
 
-resource maestroMqttEventHubDataReceiverRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (kustoEnabled && eventhubEnabled && maestroMqttEnabled && kustoPrincipalId != '') {
+resource maestroMqttEventHubDataReceiverRoleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (eventHubProvisioned && maestroMqttEnabled && !personalDevKustoEnabled && kustoPrincipalId != '') {
   scope: eventHubNamespace::maestroMqttEventHub
   name: guid(eventHubNamespace::maestroMqttEventHub.id, kustoPrincipalId, eventHubDataReceiverRole)
   properties: {
@@ -145,12 +152,12 @@ resource maestroMqttEventHubDataReceiverRoleAssignment 'Microsoft.Authorization/
   }
 }
 
-output auditLogsEventHubId string = kustoEnabled && eventhubEnabled ? eventHubNamespace::eventHub.id : ''
-output alertEventsEventHubId string = kustoEnabled && eventhubEnabled ? eventHubNamespace::alertEventsEventHub.id : ''
-output maestroMqttEventHubId string = kustoEnabled && eventhubEnabled && maestroMqttEnabled
+output auditLogsEventHubId string = eventHubProvisioned ? eventHubNamespace::eventHub.id : ''
+output alertEventsEventHubId string = eventHubProvisioned ? eventHubNamespace::alertEventsEventHub.id : ''
+output maestroMqttEventHubId string = eventHubProvisioned && maestroMqttEnabled
   ? eventHubNamespace::maestroMqttEventHub.id
   : ''
-output eventHubNamespaceName string = kustoEnabled && eventhubEnabled ? eventHubNamespace.name : ''
-output auditLogsEventHubAuthRuleId string = kustoEnabled && eventhubEnabled
+output eventHubNamespaceName string = eventHubProvisioned ? eventHubNamespace.name : ''
+output auditLogsEventHubAuthRuleId string = eventHubProvisioned
   ? eventHubNamespace::diagnosticSettingsAuthRule.id
   : ''

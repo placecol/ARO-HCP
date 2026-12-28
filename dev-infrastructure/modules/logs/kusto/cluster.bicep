@@ -44,6 +44,12 @@ param autoScaleMax int
 @description('Toggle if autoscale should be enabled')
 param enableAutoScale bool
 
+@description('Stop the cluster automatically when it is idle (no data ingestion and no queries) for 5 days. The interval is fixed by Azure and cannot be configured; the cluster does not restart automatically. See https://learn.microsoft.com/azure/data-explorer/auto-stop-clusters')
+param enableAutoStop bool = false
+
+@description('Value of the aroHCPPurpose tag on the Kusto cluster, e.g. "logs" for shared clusters or "personal-dev-logs" for personal dev clusters')
+param purpose string = 'logs'
+
 type Permission = {
   tenantId: string
   groupId: string
@@ -89,7 +95,7 @@ resource kusto 'Microsoft.Kusto/clusters@2024-04-13' = {
     tier: tier
   }
   tags: {
-    aroHCPPurpose: 'logs'
+    aroHCPPurpose: purpose
     aroHCPGeoShortId: geoShortId
     aroHCPEnvironment: environment
   }
@@ -104,7 +110,7 @@ resource kusto 'Microsoft.Kusto/clusters@2024-04-13' = {
       minimum: autoScaleMin
       maximum: autoScaleMax
     }
-    enableAutoStop: false
+    enableAutoStop: enableAutoStop
   }
 
   // Cluster level permissions

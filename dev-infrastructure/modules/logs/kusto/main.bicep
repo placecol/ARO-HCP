@@ -61,6 +61,15 @@ param autoScaleMax int
 @description('Toggle if autoscale should be enabled')
 param enableAutoScale bool
 
+@description('Stop the cluster automatically when it is idle (no data ingestion and no queries) for 5 days. Azure-fixed interval, no auto-restart. See https://learn.microsoft.com/azure/data-explorer/auto-stop-clusters')
+param enableAutoStop bool = false
+
+@description('Value of the aroHCPPurpose tag on the Kusto cluster')
+param purpose string = 'logs'
+
+@description('Deploy only the databases and tables needed by the EventHub-carried streams (MonitoringEvents.alertEvents plus the ServiceLogs staging tables rawAksEvents and rawMaestroMqttConnections), skipping the arobit-ingested tables and the AllAroHcpLogs routing schema. Used for personal dev clusters: the full deployment creates more than 50 Kusto script resources, which exceeds the service limit of 50 scripts per cluster, while this mode creates 5.')
+param ehStreamsOnly bool = false
+
 @description('Fresh ADX update tag for the final permission cleanup on each deployment.')
 param cleanupForceUpdateTag string = newGuid()
 
@@ -71,7 +80,9 @@ var db = {
   allAroHcpLogs: allAroHcpLogsDatabase
 }
 
-var databases = [db.serviceLogs, db.hostedControlPlaneLogs, db.monitoringEvents, db.allAroHcpLogs]
+var databases = ehStreamsOnly
+  ? [db.serviceLogs, db.monitoringEvents]
+  : [db.serviceLogs, db.hostedControlPlaneLogs, db.monitoringEvents, db.allAroHcpLogs]
 var hasGrafana = enableGrafanaIntegration && grafanaPrincipalId != '' && grafanaPrincipalId != '__grafanaPrincipalId__'
 
 var dummyScript = '.create-or-alter function with (docstring = \'dummy function to run last and to remove permission\') dummyFunction() {print \'dummy\'}'
@@ -100,6 +111,14 @@ var allServiceLogsTablesKQL = {
   ciPullRequests: loadTextContent('tables/ciPullRequests.kql')
   maestroMqttConnections: loadTextContent('tables/maestroMqttConnections.kql')
 }
+
+// In ehStreamsOnly mode only the EventHub staging tables are created on
+// ServiceLogs; the arobit-ingested tables stay empty and are skipped to stay
+// under the Kusto service limit of 50 scripts per cluster.
+var serviceLogsTablesKQL = ehStreamsOnly ? {
+  aksEvents: loadTextContent('tables/aksEvents.kql')
+  maestroMqttConnections: loadTextContent('tables/maestroMqttConnections.kql')
+} : allServiceLogsTablesKQL
 
 // New CI tables in ServiceLogs. They are deployed together as a single ciTables
 // script because a Kusto cluster allows at most 50 script resources, so adding a
@@ -186,6 +205,8 @@ module cluster 'cluster.bicep' = {
     autoScaleMin: autoScaleMin
     autoScaleMax: autoScaleMax
     enableAutoScale: enableAutoScale
+    enableAutoStop: enableAutoStop
+    purpose: purpose
   }
 }
 
@@ -202,7 +223,7 @@ module serviceLogs 'database.bicep' = {
   dependsOn: [cluster]
 }
 
-module hostedControlPlaneLogs 'database.bicep' = {
+module hostedControlPlaneLogs 'database.bicep' = if (!ehStreamsOnly) {
   name: 'hostedControlPlaneLogs'
   params: {
     location: location
@@ -223,13 +244,13 @@ module monitoringEvents 'database.bicep' = {
     softDeletePeriod: 'P90D'
     hotCachePeriod: 'P2D'
   }
-  dependsOn: [hostedControlPlaneLogs]
+  dependsOn: ehStreamsOnly ? [serviceLogs] : [hostedControlPlaneLogs]
 }
 
 // Migration step 1: the new consolidated logs database. Default retention matches
 // ServiceLogs (P90D); the shorter HCP retention is applied per-table on
 // tab_hcpContainerLogs (14d) inside its routing script.
-module allAroHcpLogs 'database.bicep' = {
+module allAroHcpLogs 'database.bicep' = if (!ehStreamsOnly) {
   name: 'allarohcplogs'
   params: {
     location: location
@@ -243,13 +264,13 @@ module allAroHcpLogs 'database.bicep' = {
 
 // 3. Create Tables
 module serviceLogsTables 'script.bicep' = [
-  for tableName in objectKeys(allServiceLogsTablesKQL): {
+  for tableName in objectKeys(serviceLogsTablesKQL): {
     name: 'serviceLogsTablesScript-${tableName}'
     params: {
       kustoName: kustoName
       databaseName: db.serviceLogs
       scriptName: tableName
-      scriptContent: allServiceLogsTablesKQL[tableName]
+      scriptContent: serviceLogsTablesKQL[tableName]
       principalPermissionsAction: 'RetainPermissionOnScriptCompletion'
       continueOnErrors: false
     }
@@ -258,7 +279,7 @@ module serviceLogsTables 'script.bicep' = [
 ]
 
 // 3a. New CI tables, bundled into a single script resource (see ciTablesKQL).
-module ciTables 'script.bicep' = {
+module ciTables 'script.bicep' = if (!ehStreamsOnly) {
   name: 'serviceLogsCITablesScript'
   params: {
     kustoName: kustoName
@@ -272,7 +293,7 @@ module ciTables 'script.bicep' = {
 }
 
 module hostedControlPlaneLogsTables 'script.bicep' = [
-  for tableName in objectKeys(allCustomerLogsTablesKQL): {
+  for tableName in objectKeys(allCustomerLogsTablesKQL): if (!ehStreamsOnly) {
     name: 'customerLogsTablesScript-${tableName}'
     params: {
       kustoName: kustoName
@@ -305,7 +326,7 @@ module monitoringEventsTables 'script.bicep' = [
 // Runs before the typed tables so their update policies can reference rawLogs and
 // the routing helper functions.
 module routingFoundation 'script.bicep' = [
-  for scriptName in objectKeys(routingFoundationKQL): {
+  for scriptName in objectKeys(routingFoundationKQL): if (!ehStreamsOnly) {
     name: 'routingFoundation-${scriptName}'
     params: {
       kustoName: kustoName
@@ -321,7 +342,7 @@ module routingFoundation 'script.bicep' = [
 
 // 3c. AllAroHcpLogs typed target tables (tab_*) + rawToX() transforms + update policies.
 module routingTables 'script.bicep' = [
-  for tableName in objectKeys(routingTablesKQL): {
+  for tableName in objectKeys(routingTablesKQL): if (!ehStreamsOnly) {
     name: 'routingTablesScript-${tableName}'
     params: {
       kustoName: kustoName
@@ -339,7 +360,7 @@ module routingTables 'script.bicep' = [
 // Runs after the tab_* tables so the view bodies reference existing local tables.
 // The per-view '<view>View-script' resources this replaces are deleted by the
 // kusto-legacy/cleanup step of the Geography pipeline before this deployment.
-module routingViews 'script.bicep' = {
+module routingViews 'script.bicep' = if (!ehStreamsOnly) {
   name: 'routingViewsScript'
   params: {
     kustoName: kustoName
@@ -410,17 +431,23 @@ module removePermission 'script.bicep' = [
       forceUpdateTag: cleanupForceUpdateTag
       continueOnErrors: false
     }
-    dependsOn: [
-      databaseUserScripts
-      serviceLogsTables
-      ciTables
-      hostedControlPlaneLogsTables
-      monitoringEventsTables
-      routingFoundation
-      routingTables
-      routingViews
-      grafanaServiceLogsAccess
-    ]
+    dependsOn: ehStreamsOnly
+      ? [
+          databaseUserScripts
+          serviceLogsTables
+          monitoringEventsTables
+        ]
+      : [
+          databaseUserScripts
+          serviceLogsTables
+          ciTables
+          hostedControlPlaneLogsTables
+          monitoringEventsTables
+          routingFoundation
+          routingTables
+          routingViews
+          grafanaServiceLogsAccess
+        ]
   }
 ]
 

@@ -599,11 +599,15 @@ kusto:
   costReporting:
     identityName: kusto-cost-reporter
   enableAutoScale: true
+  enableAutoStop: false
   hostedControlPlaneLogsDatabase: HostedControlPlaneLogs
   kustoName: hcp-dev-us-2
   location: eastus2
   manageInstance: true
   monitoringEventsDatabase: MonitoringEvents
+  personalDev:
+    enabled: false
+  purpose: logs
   rg: hcp-kusto-us
   serviceLogsDatabase: ServiceLogs
   sku: Standard_E16ads_v5

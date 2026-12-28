@@ -139,6 +139,34 @@ To access the Maestro Azure Postgres DB run
 
 By default, metrics from infra/management services are ingested into Azure Managed Prometheus (AMP).
 
+### Personal dev Kusto cluster
+
+By default, a personal DEV environment sends its service logs to the shared dev Kusto cluster (via the arobit forwarder) and its alert events go nowhere: the alert Event Hub is not deployed for personal environments because data connections on the shared cluster could not be cleaned up reliably (see [PR #4614](https://github.com/Azure/ARO-HCP/pull/4614)).
+
+You can instead deploy a dedicated low-cost Kusto cluster into your environment's regional resource group and route the EventHub-carried streams — **alert events** (`MonitoringEvents.alertEvents`) and **AKS audit logs** (`ServiceLogs.rawAksEvents`) — to it. arobit service logs keep flowing to the shared cluster either way. Maestro MQTT diagnostics are not routed.
+
+To enable it, set the following in `config/config.yaml` before deploying (the flag is off by default and only affects `DEPLOY_ENV=pers`):
+
+  ```yaml
+  clouds:
+    dev:
+      environments:
+        pers:
+          defaults:
+            kusto:
+              personalDev:
+                enabled: true
+  ```
+
+Then (re-)run `make personal-dev-env`. The cluster is deployed as `kusto-pers-<regionShort>` (e.g. `kusto-pers-usw3test`) into your regional resource group (`hcp-underlay-pers-<regionShort>`), using the `Dev(No SLA)_Standard_E2a_v4` SKU with automatic stop enabled. It is tagged `aroHCPPurpose: personal-dev-logs` so it can be told apart from shared clusters.
+
+Cost and lifecycle notes:
+
+- The cluster stops automatically after 5 days without any data ingestion or queries (Azure-fixed interval). Environments that keep emitting alerts stay warm, since alert ingestion counts as activity — stop the cluster manually for deterministic cost control.
+- `make personal-dev-kusto-stop` stops the cluster (compute charges stop, data is kept) and `make personal-dev-kusto-start` starts it again (takes ~10 minutes). `make personal-dev-kusto-status` shows its state. All three resolve the cluster for the current user automatically.
+- While the cluster is stopped, events keep accumulating on the environment's Event Hubs (7-day retention) and are ingested from the consumer-group checkpoints once it is started again.
+- Everything (cluster, Event Hubs, data connections) lives in your regional resource group, so it is removed together with the rest of your environment during cleanup.
+
 ## Cleanup
 
 Besides the automated cleanup for non-persistent environments, you can manually delete your personal DEV environment with the following command, choosing to wait for the deletion to complete or not:

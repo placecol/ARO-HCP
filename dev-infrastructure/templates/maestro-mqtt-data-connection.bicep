@@ -18,13 +18,16 @@ param location string = resourceGroup().location
 
 param kustoEnabled bool
 param eventhubEnabled bool
+
+@description('Whether a personal dev Kusto cluster is enabled in this region (kusto.personalDev.enabled). When true, this environment\'s Event Hub streams are consumed by its personal dev Kusto cluster (kustoPersDev service group) and no data connection may be created on the shared cluster.')
+param personalDevKustoEnabled bool = false
 param maestroMqttEnabled bool
 
 resource kustoCluster 'Microsoft.Kusto/clusters@2024-04-13' existing = if (kustoEnabled) {
   name: kustoName
 }
 
-resource maestroMqttDataConnection 'Microsoft.Kusto/clusters/databases/dataConnections@2024-04-13' = if (kustoEnabled && eventhubEnabled && maestroMqttEnabled) {
+resource maestroMqttDataConnection 'Microsoft.Kusto/clusters/databases/dataConnections@2024-04-13' = if (kustoEnabled && eventhubEnabled && maestroMqttEnabled && !personalDevKustoEnabled) {
   name: '${kustoName}/${databaseName}/${kustoDataConnectionName}'
   location: location
   kind: 'EventHub'
