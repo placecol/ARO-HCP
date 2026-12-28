@@ -36,6 +36,7 @@ import (
 
 const (
 	taskReconcile     = "reconcile"
+	taskCompensation  = "compensation"
 	taskResultSuccess = "success"
 	taskResultError   = "error"
 )
@@ -114,6 +115,14 @@ var (
 			Help: "Total number of Azure API request attempts issued by the alert suppression controller, by HTTP status code.",
 		},
 		[]string{"api", "operation", "status_code"},
+	)
+
+	compensationFailures = promauto.With(legacyregistry.Registerer()).NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "alertsuppression_compensation_failures_total",
+			Help: "Suppressed alerts the controller could not keep flowing to Kusto, per scope. Failed alerts are re-attempted while they remain within the compensation lookback.",
+		},
+		[]string{"scope"},
 	)
 )
 

@@ -143,6 +143,21 @@ resourceGroups:
     parameters: configurations/output-audit-logs-eventhub.tmpl.bicepparam
     deploymentLevel: ResourceGroup
     outputOnly: true
+  # Kusto compensation (ARO-30656): Data Sender on the alert events Event
+  # Hub for the fleet controller-manager's alert suppression controller,
+  # which pushes the alerts its suppressions hide from the hub. The hub
+  # itself is deployed by the region pipeline's auditLogsEventHub step,
+  # which the Region entrypoint runs before the service deployments, so
+  # the existing reference resolves. The template skips the assignment in
+  # environments that do not deploy the hub.
+  - name: fleet-compensation-permissions
+    action: ARM
+    template: templates/fleet-compensation-permissions.bicep
+    parameters: configurations/fleet-compensation-permissions.tmpl.bicepparam
+    deploymentLevel: ResourceGroup
+    dependsOn:
+    - resourceGroup: service
+      step: cluster
 - name: svcKV
   resourceGroup: '{{ .serviceKeyVault.rg }}'
   subscription: '{{ .serviceKeyVault.subscription.key }}'

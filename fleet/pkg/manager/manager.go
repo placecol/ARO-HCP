@@ -75,6 +75,9 @@ type Manager struct {
 	AlertSupScopes          map[string]string
 	AlertSupPromRuleGroupRG string
 	AlertSupAprRG           string
+
+	AlertSupCompensationEventHubNamespace string
+	AlertSupCompensationEventHubName      string
 }
 
 // Run starts the fleet controller manager. It serves /healthz, /startupz and /metrics,

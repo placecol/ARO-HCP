@@ -76,6 +76,18 @@ type Config struct {
 	// AprRG is the dedicated resource group where the controller
 	// renders alert processing rules.
 	AprRG string
+
+	// CompensationEventHubNamespace is the fully qualified namespace of
+	// the alert events Event Hub that feeds Kusto (e.g.
+	// "hcp-pers-usw3test-auditlogs-eh.servicebus.windows.net"). The
+	// controller pushes suppressed alerts there to compensate for the
+	// Event Hub action group its alert processing rules remove. Empty,
+	// together with CompensationEventHubName, disables compensation.
+	CompensationEventHubNamespace string
+
+	// CompensationEventHubName is the name of the alert events Event Hub
+	// inside CompensationEventHubNamespace.
+	CompensationEventHubName string
 }
 
 // Controller periodically reconciles operator-declared alert suppression
@@ -96,6 +108,7 @@ type Controller struct {
 
 	aprClient      *armAPRClient
 	promRuleGroups promRuleGroupLister
+	compensation   *compensator
 	azureCred      azcore.TokenCredential
 	azureOpts      *policy.ClientOptions
 
@@ -124,6 +137,9 @@ func NewController(
 	clientOptions *policy.ClientOptions,
 ) (*Controller, error) {
 	if len(config.Scopes) == 0 && config.PromRuleGroupRG == "" && config.AprRG == "" {
+		if config.CompensationEventHubNamespace != "" || config.CompensationEventHubName != "" {
+			return nil, fmt.Errorf("alert suppression kusto compensation requires alert suppression to be configured")
+		}
 		return &Controller{
 			name:          AlertSuppressionControllerName,
 			fleetDBClient: fleetDBClient,
@@ -158,6 +174,26 @@ func NewController(
 		return nil, err
 	}
 
+	var compensation *compensator
+	if config.CompensationEventHubNamespace != "" || config.CompensationEventHubName != "" {
+		if config.CompensationEventHubNamespace == "" || config.CompensationEventHubName == "" {
+			return nil, fmt.Errorf("alert suppression compensation requires both the event hub namespace and name")
+		}
+		querier, err := newArmAlertsQuerier(credential, clientOptions)
+		if err != nil {
+			return nil, err
+		}
+		producer, err := newEventHubProducer(config.CompensationEventHubNamespace, config.CompensationEventHubName, credential)
+		if err != nil {
+			return nil, err
+		}
+		amws := make([]amwScope, 0, len(scopes))
+		for _, scope := range scopes {
+			amws = append(amws, amwScope(scope))
+		}
+		compensation = newCompensator(querier, producer, amws)
+	}
+
 	pollInterval := config.PollInterval
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval
@@ -178,6 +214,7 @@ func NewController(
 		subscription:    subscription,
 		aprClient:       apr,
 		promRuleGroups:  ruleGroups,
+		compensation:    compensation,
 		azureCred:       credential,
 		azureOpts:       clientOptions,
 		clock:           clock.RealClock{},
@@ -244,6 +281,13 @@ func (c *Controller) Run(ctx context.Context) {
 	)
 
 	defer c.queue.ShutDown()
+	if c.compensation != nil {
+		defer func() {
+			if err := c.compensation.close(); err != nil {
+				logger.Error(err, "Failed to close the alert events hub producer")
+			}
+		}()
+	}
 
 	go wait.UntilWithContext(ctx, c.runWorker, time.Second)
 	go wait.JitterUntilWithContext(ctx, func(ctx context.Context) { c.queue.Add(reconcileKey) }, c.pollInterval, 0.1, true)
@@ -383,9 +427,11 @@ func (s *aprRenderState) claim(names ...string) {
 // If state retrieval fails at any point the reconcile pass is abandonded.
 //
 // Once state is retrieved the following operations are performed:
-// 1. Create AlertRuleCatalogEntry documents for new prometheus alert rules.
-// 2. Calculate and persist desired state for each AlertRuleCatalogEntry.
-// 3. Cleanup orphanced alert processing rules and publish metrics.
+//  1. Create AlertRuleCatalogEntry documents for new prometheus alert rules.
+//  2. Calculate and persist desired state for each AlertRuleCatalogEntry.
+//  3. Cleanup orphanced alert processing rules and publish metrics.
+//  4. Compensate: push alerts suppressed by the rendered rules to the
+//     alert events Event Hub so their Kusto record is preserved.
 func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 	now := c.clock.Now()
 
@@ -429,6 +475,17 @@ func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 		ownedByEntry: make(map[ownershipKey][]string),
 	}
 	aprCounters := &renderedAPRCounters{present: make(map[string]struct{})}
+	// ruleScopes maps lowercased alert rule names to their scope, the set
+	// of cataloged rules compensation matches suppressed alerts against.
+	var ruleScopes map[string]string
+	if c.compensation != nil {
+		ruleScopes = make(map[string]string)
+		for _, scope := range c.scopes {
+			for _, entry := range catalogs[scope.name] {
+				ruleScopes[strings.ToLower(entry.Status.AlertRuleName)] = scope.name
+			}
+		}
+	}
 	for _, rule := range aprs {
 		if rule.Name != nil && IsOwnedAPR(rule) {
 			aprRenderState.actual[*rule.Name] = rule
@@ -489,6 +546,18 @@ func (c *Controller) reconcile(ctx context.Context, logger logr.Logger) error {
 	}
 
 	errs = append(errs, c.removeOrphanAPRs(ctx, logger, aprRenderState, aprCounters)...)
+
+	if c.compensation != nil {
+		err := c.runTask(taskCompensation, func() error {
+			return recoverPanic(ctx, func() error {
+				return c.compensation.compensate(ctx, logger, ruleScopes, now)
+			})
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("compensating suppressed alerts: %w", err))
+		}
+	}
+
 	aprCounters.publish(c)
 	return errors.Join(errs...)
 }

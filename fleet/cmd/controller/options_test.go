@@ -156,6 +156,31 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "kusto compensation accepts the event hub pair",
+			modify: func(opts *RawControllerOptions) {
+				opts.AlertSupCompensationEventHubNamespace = "ns.servicebus.windows.net"
+				opts.AlertSupCompensationEventHubName = "metric-alerts"
+			},
+		},
+		{
+			name: "kusto compensation requires both event hub halves",
+			modify: func(opts *RawControllerOptions) {
+				opts.AlertSupCompensationEventHubName = "metric-alerts"
+			},
+			wantErr:     true,
+			errContains: "must be set together",
+		},
+		{
+			name: "kusto compensation requires alert suppression",
+			modify: func(opts *RawControllerOptions) {
+				clearAlertSup(opts)
+				opts.AlertSupCompensationEventHubNamespace = "ns.servicebus.windows.net"
+				opts.AlertSupCompensationEventHubName = "metric-alerts"
+			},
+			wantErr:     true,
+			errContains: "requires alert suppression to be configured",
+		},
 	}
 
 	for _, tt := range tests {

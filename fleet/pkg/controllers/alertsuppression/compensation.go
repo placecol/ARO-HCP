@@ -1,0 +1,281 @@
+// Copyright 2026 Microsoft Corporation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package alertsuppression
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/go-logr/logr"
+)
+
+// Kusto compensation (APR mechanism only).
+//
+// A rendered alert processing rule uses RemoveAllActionGroups, which strips
+// the Event Hub action group that feeds the alert events stream into Kusto
+// alongside the ICM action group. The controller therefore re-establishes
+// the downstream record out-of-band: every pass it pulls fired alerts Azure
+// marked as suppressed from the Azure Monitor alerts API for each
+// configured Azure Monitor Workspace, keeps those belonging to a cataloged
+// alert rule, and pushes the ones it has not yet forwarded to the alert
+// events Event Hub as Common Alert Schema events, from where Kusto ingests
+// them via the normal path.
+//
+// An alert is isSuppressed once a processing rule removed its action
+// groups; the flag is Azure's own evaluation of the rule's schedule,
+// conditions and filters, so the controller does not re-evaluate them.
+// Alerts suppressed by any processing rule on a cataloged rule are
+// compensated: the goal is that suppressed alert data stays recorded in
+// Kusto, whoever rendered the suppressing rule. Resolved alerts are
+// deliberately excluded: the rendered rules only match firing alerts, so
+// resolution records flow to Kusto (and ICM) through the normal path.
+//
+// De-duplication is a best-effort in-memory set of forwarded alert IDs,
+// pruned once they age past the lookback below. It does not survive
+// restarts or leader changes (bounded duplication of recent alerts), so
+// de-duplication is also required on the Kusto side.
+
+const (
+	// compensationLookback bounds the alerts pull: only fired suppressed
+	// alerts that started within the lookback are compensated. The normal
+	// Event Hub stream delivers an alert's fired record once, at firing
+	// time, so compensation only needs to cover the gap between firing and
+	// the controller noticing (normally one or two poll intervals); the
+	// half hour covers transient API failures and short controller
+	// outages. It is also the feature's recovery horizon: an alert that
+	// ages past the lookback before a successful push is not recovered.
+	compensationLookback = 30 * time.Minute
+
+	// commonAlertSchemaID identifies the payload shape pushed to the alert
+	// events Event Hub. The Kusto ingestion mapping (rawAlertEvents)
+	// unpacks raw.data.essentials and raw.data.alertContext, matching the
+	// payload Azure's own Event Hub action group emits.
+	commonAlertSchemaID = "azureMonitorCommonAlertSchemaJSON"
+)
+
+// suppressedAlertQuerier pulls fired alerts Azure marked as suppressed,
+// from one Azure Monitor Workspace scope.
+type suppressedAlertQuerier interface {
+	// list returns the suppressed fired alerts of the given Azure Monitor
+	// Workspace scope that started at or after the given time.
+	list(ctx context.Context, amwResourceID string, since time.Time) ([]alertRecord, error)
+}
+
+// eventProducer pushes alert events onto the alert events Event Hub.
+type eventProducer interface {
+	send(ctx context.Context, events [][]byte) error
+	close() error
+}
+
+// amwScope pairs one configured scope with its Azure Monitor Workspace.
+type amwScope struct {
+	name          string
+	amwResourceID string
+}
+
+// compensator keeps suppressed alert records flowing to Kusto.
+type compensator struct {
+	alerts   suppressedAlertQuerier
+	producer eventProducer
+	amws     []amwScope
+	lookback time.Duration
+
+	// forwarded holds the alert IDs already pushed to the Event Hub and
+	// when they were forwarded. Entries age out with the lookback: an
+	// alert is visible to the pull for lookback after it fired, and it is
+	// only ever forwarded after being visible, so a forwarded entry always
+	// outlives the alert's visibility and nothing is sent twice.
+	forwarded map[string]time.Time
+}
+
+func newCompensator(alerts suppressedAlertQuerier, producer eventProducer, amws []amwScope) *compensator {
+	return &compensator{
+		alerts:    alerts,
+		producer:  producer,
+		amws:      amws,
+		lookback:  compensationLookback,
+		forwarded: make(map[string]time.Time),
+	}
+}
+
+func (c *compensator) close() error {
+	return c.producer.close()
+}
+
+// alertRecord is one pulled alert, normalized from the Azure Monitor
+// alerts API for matching and payload rendering.
+type alertRecord struct {
+	ID         string          `json:"id"`
+	Name       string          `json:"name"`
+	Properties alertProperties `json:"properties"`
+}
+
+type alertProperties struct {
+	Essentials alertEssentials `json:"essentials"`
+	Context    json.RawMessage `json:"context"`
+}
+
+// alertEssentials carries the matching and payload fields of an alert's
+// essentials. Field names follow the ARM alert resource.
+type alertEssentials struct {
+	AlertRule                        string     `json:"alertRule"`
+	Severity                         string     `json:"severity"`
+	SignalType                       string     `json:"signalType"`
+	MonitorCondition                 string     `json:"monitorCondition"`
+	MonitorService                   string     `json:"monitorService"`
+	StartDateTime                    time.Time  `json:"startDateTime"`
+	MonitorConditionResolvedDateTime *time.Time `json:"monitorConditionResolvedDateTime"`
+	TargetResource                   string     `json:"targetResource"`
+	TargetResourceType               string     `json:"targetResourceType"`
+}
+
+// compensate pulls the suppressed fired alerts of every configured Azure
+// Monitor Workspace and pushes those belonging to a cataloged alert rule
+// (ruleScopes maps lowercased rule names to their scope) that have not
+// been forwarded yet to the alert events Event Hub.
+func (c *compensator) compensate(ctx context.Context, logger logr.Logger, ruleScopes map[string]string, now time.Time) error {
+	if len(ruleScopes) == 0 {
+		// Nothing is cataloged; there is nothing to compensate for.
+		return nil
+	}
+	since := now.Add(-c.lookback)
+
+	type candidate struct {
+		alert alertRecord
+		scope string
+	}
+	candidates := make([]candidate, 0)
+	for _, amw := range c.amws {
+		alerts, err := c.alerts.list(ctx, amw.amwResourceID, since)
+		if err != nil {
+			compensationFailures.WithLabelValues(amw.name).Inc()
+			return fmt.Errorf("listing suppressed alerts of scope %q: %w", amw.name, err)
+		}
+		for _, alert := range alerts {
+			scope, ok := ruleScopes[strings.ToLower(alert.Properties.Essentials.AlertRule)]
+			if !ok {
+				continue
+			}
+			if _, forwarded := c.forwarded[alert.Name]; forwarded {
+				continue
+			}
+			candidates = append(candidates, candidate{alert: alert, scope: scope})
+		}
+	}
+	if len(candidates) == 0 {
+		c.prune(now)
+		return nil
+	}
+
+	type pending struct {
+		alertID string
+		event   []byte
+		scope   string
+	}
+	events := make([]pending, 0, len(candidates))
+	for _, candidate := range candidates {
+		event, err := candidate.alert.commonAlertSchemaEvent()
+		if err != nil {
+			// Not retryable in a useful way; surface but keep going.
+			logger.Error(err, "Cannot encode suppressed alert, skipping", "alertID", candidate.alert.Name)
+			continue
+		}
+		events = append(events, pending{alertID: candidate.alert.Name, event: event, scope: candidate.scope})
+	}
+	if len(events) > 0 {
+		bodies := make([][]byte, 0, len(events))
+		for _, e := range events {
+			bodies = append(bodies, e.event)
+		}
+		if err := c.producer.send(ctx, bodies); err != nil {
+			for _, e := range events {
+				compensationFailures.WithLabelValues(e.scope).Inc()
+			}
+			return fmt.Errorf("pushing suppressed alerts to the event hub: %w", err)
+		}
+		for _, e := range events {
+			c.forwarded[e.alertID] = now
+		}
+		logger.Info("Forwarded suppressed alerts to the alert events hub", "count", len(events))
+	}
+
+	c.prune(now)
+	return nil
+}
+
+// prune drops dedup entries older than the lookback, bounding memory to
+// the alerts of the last half hour.
+func (c *compensator) prune(now time.Time) {
+	for alertID, forwarded := range c.forwarded {
+		if now.Sub(forwarded) >= c.lookback {
+			delete(c.forwarded, alertID)
+		}
+	}
+}
+
+// commonAlertSchemaEvent renders the alert into the Common Alert Schema
+// payload shape the alert events Event Hub stream (and its Kusto ingestion
+// mapping) expects. Azure's own Event Hub action group is suppressed for
+// this alert, so the controller emits the event itself.
+func (a alertRecord) commonAlertSchemaEvent() ([]byte, error) {
+	var resolved string
+	if t := a.Properties.Essentials.MonitorConditionResolvedDateTime; t != nil {
+		resolved = t.UTC().Format(time.RFC3339)
+	}
+
+	event := struct {
+		SchemaID string `json:"schemaId"`
+		Data     struct {
+			Essentials commonAlertSchemaEssentials `json:"essentials"`
+			// AlertContext is the alert's firing context; the ARM alert
+			// resource calls it "context".
+			AlertContext json.RawMessage `json:"alertContext"`
+		} `json:"data"`
+	}{}
+	event.SchemaID = commonAlertSchemaID
+	event.Data.Essentials = commonAlertSchemaEssentials{
+		AlertID:            a.Name,
+		AlertRule:          a.Properties.Essentials.AlertRule,
+		Severity:           a.Properties.Essentials.Severity,
+		SignalType:         a.Properties.Essentials.SignalType,
+		MonitorCondition:   a.Properties.Essentials.MonitorCondition,
+		MonitorService:     a.Properties.Essentials.MonitorService,
+		FiredDateTime:      a.Properties.Essentials.StartDateTime.UTC().Format(time.RFC3339),
+		ResolvedDateTime:   resolved,
+		AlertTargetIDs:     []string{a.Properties.Essentials.TargetResource},
+		TargetResourceType: a.Properties.Essentials.TargetResourceType,
+	}
+	event.Data.AlertContext = a.Properties.Context
+
+	return json.Marshal(event)
+}
+
+// commonAlertSchemaEssentials carries the Common Alert Schema fields the
+// Kusto alertEvents transform unpacks.
+type commonAlertSchemaEssentials struct {
+	AlertID            string   `json:"alertId"`
+	AlertRule          string   `json:"alertRule"`
+	Severity           string   `json:"severity"`
+	SignalType         string   `json:"signalType"`
+	MonitorCondition   string   `json:"monitorCondition"`
+	MonitorService     string   `json:"monitorService"`
+	FiredDateTime      string   `json:"firedDateTime"`
+	ResolvedDateTime   string   `json:"resolvedDateTime,omitempty"`
+	AlertTargetIDs     []string `json:"alertTargetIDs"`
+	TargetResourceType string   `json:"targetResourceType"`
+}

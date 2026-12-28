@@ -78,6 +78,9 @@ type RawControllerOptions struct {
 	AlertSupPromRuleGroupRG string
 	AlertSupAprRG           string
 
+	AlertSupCompensationEventHubNamespace string
+	AlertSupCompensationEventHubName      string
+
 	NodePoolProfile string
 
 	AzureRegionAvailabilityZoneCount int
@@ -112,6 +115,8 @@ func BindControllerOptions(opts *RawControllerOptions, cmd *cobra.Command) error
 	cmd.Flags().StringArrayVar(&opts.AlertSupScopeAMWs, "alert-suppression-scope", opts.AlertSupScopeAMWs, "Alert suppression scope mapping '<scope>=<azure monitor workspace resource ID>' (e.g. hcps=/subscriptions/.../microsoft.monitor/accounts/hcps-eastus). Can be specified multiple times; at least one is required to enable the controller.")
 	cmd.Flags().StringVar(&opts.AlertSupPromRuleGroupRG, "alert-suppression-rule-groups-resource-group", opts.AlertSupPromRuleGroupRG, "Regional resource group hosting the Prometheus rule groups (the alert rule catalog source); the controller only reads from it.")
 	cmd.Flags().StringVar(&opts.AlertSupAprRG, "alert-suppression-apr-resource-group", opts.AlertSupAprRG, "Dedicated resource group where the controller renders alert processing rules (suppression actual state).")
+	cmd.Flags().StringVar(&opts.AlertSupCompensationEventHubNamespace, "alert-suppression-compensation-event-hub-namespace", opts.AlertSupCompensationEventHubNamespace, "Fully qualified namespace of the alert events Event Hub that feeds Kusto (e.g. hcp-pers-westus3-auditlogs-eh.servicebus.windows.net). The controller pushes alerts its suppressions hide from the hub, pulled from the Azure Monitor alerts API of each configured workspace. Required together with --alert-suppression-compensation-event-hub-name to enable Kusto compensation.")
+	cmd.Flags().StringVar(&opts.AlertSupCompensationEventHubName, "alert-suppression-compensation-event-hub-name", opts.AlertSupCompensationEventHubName, "Name of the alert events Event Hub inside the compensation namespace (e.g. metric-alerts). Required together with --alert-suppression-compensation-event-hub-namespace to enable Kusto compensation.")
 	cmd.Flags().StringVar(&opts.NodePoolProfile, "nodepool-profile", opts.NodePoolProfile, "Shadow-only node pool tier profile (ci, development, integration, production); empty disables reporting. Never mutates pools.")
 	cmd.Flags().IntVar(&opts.AzureRegionAvailabilityZoneCount, "azure-region-availability-zone-count", opts.AzureRegionAvailabilityZoneCount, fmt.Sprintf("Number of availability zones the region offers. Node pool planning fails if this is below %d.", compute.RequiredAvailabilityZones))
 	for _, flag := range []string{
@@ -197,6 +202,14 @@ func (o *RawControllerOptions) Validate(ctx context.Context) (*ValidatedControll
 		}
 	}
 
+	// Kusto compensation: both halves of the Event Hub address, or neither.
+	if (o.AlertSupCompensationEventHubNamespace != "") != (o.AlertSupCompensationEventHubName != "") {
+		return nil, utils.TrackError(fmt.Errorf("--alert-suppression-compensation-event-hub-namespace and --alert-suppression-compensation-event-hub-name must be set together"))
+	}
+	if o.AlertSupCompensationEventHubNamespace != "" && len(alertSupScopes) == 0 {
+		return nil, utils.TrackError(fmt.Errorf("--alert-suppression-compensation-event-hub-namespace requires alert suppression to be configured"))
+	}
+
 	var nodePoolProfile *compute.Profile
 	var nodePoolZones []string
 	if len(o.NodePoolProfile) > 0 {
@@ -261,6 +274,9 @@ type controllerOptions struct {
 	alertSupScopes          map[string]string
 	alertSupPromRuleGroupRG string
 	alertSupAprRG           string
+
+	alertSupCompensationEventHubNamespace string
+	alertSupCompensationEventHubName      string
 }
 
 type ControllerOptions struct {
@@ -316,24 +332,26 @@ func (o *ValidatedControllerOptions) Complete(ctx context.Context) (*ControllerO
 
 	return &ControllerOptions{
 		controllerOptions: &controllerOptions{
-			kubeApplierDBClients:    kubeApplierDBClients,
-			fleetDBClient:           fleetDBClient,
-			clustersServiceClient:   clustersServiceClient,
-			leaderElectionLock:      leaderElectionLock,
-			region:                  o.Region,
-			healthzListenAddr:       o.HealthzListenAddress,
-			metricsListenAddr:       o.MetricsListenAddress,
-			amwWorkspaceResourceIDs: o.AMWWorkspaceResourceIDs,
-			amwScalingPollInterval:  o.AMWScalingPollInterval,
-			azureCredential:         azureCredential,
-			azureClientOptions:      azureClientOptions,
-			nodePoolProfile:         o.nodePoolProfile,
-			nodePoolZones:           o.nodePoolZones,
-			alertSupPollInterval:    o.AlertSupPollInterval,
-			alertSupRetireAfter:     o.AlertSupRetireAfter,
-			alertSupScopes:          o.alertSupScopes,
-			alertSupPromRuleGroupRG: o.AlertSupPromRuleGroupRG,
-			alertSupAprRG:           o.AlertSupAprRG,
+			kubeApplierDBClients:                  kubeApplierDBClients,
+			fleetDBClient:                         fleetDBClient,
+			clustersServiceClient:                 clustersServiceClient,
+			leaderElectionLock:                    leaderElectionLock,
+			region:                                o.Region,
+			healthzListenAddr:                     o.HealthzListenAddress,
+			metricsListenAddr:                     o.MetricsListenAddress,
+			amwWorkspaceResourceIDs:               o.AMWWorkspaceResourceIDs,
+			amwScalingPollInterval:                o.AMWScalingPollInterval,
+			azureCredential:                       azureCredential,
+			azureClientOptions:                    azureClientOptions,
+			nodePoolProfile:                       o.nodePoolProfile,
+			nodePoolZones:                         o.nodePoolZones,
+			alertSupPollInterval:                  o.AlertSupPollInterval,
+			alertSupRetireAfter:                   o.AlertSupRetireAfter,
+			alertSupScopes:                        o.alertSupScopes,
+			alertSupPromRuleGroupRG:               o.AlertSupPromRuleGroupRG,
+			alertSupAprRG:                         o.AlertSupAprRG,
+			alertSupCompensationEventHubNamespace: o.AlertSupCompensationEventHubNamespace,
+			alertSupCompensationEventHubName:      o.AlertSupCompensationEventHubName,
 		},
 	}, nil
 }
@@ -374,6 +392,9 @@ func (o *ControllerOptions) Run(ctx context.Context) error {
 		AlertSupScopes:          o.alertSupScopes,
 		AlertSupPromRuleGroupRG: o.alertSupPromRuleGroupRG,
 		AlertSupAprRG:           o.alertSupAprRG,
+
+		AlertSupCompensationEventHubNamespace: o.alertSupCompensationEventHubNamespace,
+		AlertSupCompensationEventHubName:      o.alertSupCompensationEventHubName,
 	}
 	return mgr.Run(ctx)
 }

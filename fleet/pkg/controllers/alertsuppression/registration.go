@@ -25,11 +25,13 @@ func Register(registry map[string]controllerconfig.ControllerRegistration) {
 		Workers: 1,
 		Instantiate: func(ctx controllerconfig.ControllerContext) (controllerconfig.Runnable, error) {
 			config := Config{
-				PollInterval:    ctx.AlertSupPollInterval,
-				RetireAfter:     ctx.AlertSupRetireAfter,
-				Scopes:          ctx.AlertSupScopes,
-				PromRuleGroupRG: ctx.AlertSupPromRuleGroupRG,
-				AprRG:           ctx.AlertSupAprRG,
+				PollInterval:                  ctx.AlertSupPollInterval,
+				RetireAfter:                   ctx.AlertSupRetireAfter,
+				Scopes:                        ctx.AlertSupScopes,
+				PromRuleGroupRG:               ctx.AlertSupPromRuleGroupRG,
+				AprRG:                         ctx.AlertSupAprRG,
+				CompensationEventHubNamespace: ctx.AlertSupCompensationEventHubNamespace,
+				CompensationEventHubName:      ctx.AlertSupCompensationEventHubName,
 			}
 			controller, err := NewController(config, ctx.FleetDBClient, ctx.AzureCredential, ctx.AzureClientOptions)
 			if err != nil {

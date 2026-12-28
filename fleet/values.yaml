@@ -40,6 +40,18 @@ alertSuppression:
   hcpAzureMonitorWorkspaceId: "__hcpAzureMonitorWorkspaceId__"
   ruleGroupsResourceGroup: "{{ .regionRG }}"
   aprResourceGroup: "{{ .aprRG }}"
+  # Kusto compensation (ARO-30656): the alert suppression controller's
+  # rendered rules remove the Event Hub action group that feeds Kusto along
+  # with the ICM one, so the controller pulls the suppressed alerts from
+  # the Azure Monitor alerts API of each workspace and pushes them to the
+  # alert events Event Hub itself. Derived here (rather than configured in
+  # config.yaml, whose sections cannot reference sibling config keys) from
+  # the hub's own coordinates, and only in environments that deploy the
+  # hub — the same provisioning condition templates/audit-logs-eventhub.bicep
+  # uses. The empty strings keep the controller's flags (and compensation)
+  # off where the hub is not provisioned.
+  compensationEventHubNamespaceFqdn: '{{ if and .arobit.kusto.enabled (or .auditLogsEventHub.enabled .kusto.personalDev.enabled) }}{{ .auditLogsEventHub.namespace }}.servicebus.windows.net{{ end }}'
+  compensationEventHubName: '{{ if and .arobit.kusto.enabled (or .auditLogsEventHub.enabled .kusto.personalDev.enabled) }}{{ .alertEventsEventHub.name }}{{ end }}'
 azureRegionAvailabilityZoneCount: {{ .azureRegionAvailabilityZoneCount }}
 nodePoolPlanning:
   profile: '{{ .fleet.nodePoolPlanning.profile }}'

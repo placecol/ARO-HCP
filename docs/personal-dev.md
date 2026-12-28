@@ -145,6 +145,8 @@ By default, a personal DEV environment sends its service logs to the shared dev 
 
 You can instead deploy a dedicated low-cost Kusto cluster into your environment's regional resource group and route the EventHub-carried streams — **alert events** (`MonitoringEvents.alertEvents`) and **AKS audit logs** (`ServiceLogs.rawAksEvents`) — to it. arobit service logs keep flowing to the shared cluster either way. Maestro MQTT diagnostics are not routed.
 
+Because the personal dev environment then carries the alert events Event Hub, the fleet alert suppression controller's **Kusto compensation** (ARO-30656) is enabled in `pers`: alerts suppressed by an alert processing rule are still pushed to the Event Hub (pulled from the Azure Monitor alerts API of each workspace and forwarded as Common Alert Schema events), so they keep showing up in Kusto instead of vanishing while a suppression is active.
+
 To enable it, set the following in `config/config.yaml` before deploying (the flag is off by default and only affects `DEPLOY_ENV=pers`):
 
   ```yaml

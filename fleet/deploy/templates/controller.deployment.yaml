@@ -73,6 +73,12 @@ spec:
         - "{{ .Values.alertSuppression.ruleGroupsResourceGroup }}"
         - "--alert-suppression-apr-resource-group"
         - "{{ .Values.alertSuppression.aprResourceGroup }}"
+        {{- if .Values.alertSuppression.compensationEventHubNamespaceFqdn }}
+        - "--alert-suppression-compensation-event-hub-namespace"
+        - "{{ .Values.alertSuppression.compensationEventHubNamespaceFqdn }}"
+        - "--alert-suppression-compensation-event-hub-name"
+        - "{{ .Values.alertSuppression.compensationEventHubName }}"
+        {{- end }}
         - "--nodepool-profile"
         - "{{ .Values.nodePoolPlanning.profile }}"
         - "--azure-region-availability-zone-count"
