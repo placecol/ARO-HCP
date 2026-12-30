@@ -120,9 +120,17 @@ var (
 	compensationFailures = promauto.With(legacyregistry.Registerer()).NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "alertsuppression_compensation_failures_total",
-			Help: "Suppressed alerts the controller could not keep flowing to Kusto, per scope. Failed alerts are re-attempted while they remain within the compensation lookback.",
+			Help: "Failed compensation operations (listing suppressed alerts, forwarding them to the event hub), per scope. Failed alerts are re-attempted while they remain within the compensation lookback.",
 		},
-		[]string{"scope"},
+		[]string{"scope", "ops"},
+	)
+
+	compensationSend = promauto.With(legacyregistry.Registerer()).NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "alertsuppression_compensation_send_total",
+			Help: "Suppressed alerts the controller forwarded to the alert events hub, per scope and alert rule.",
+		},
+		[]string{"scope", "alert_rule"},
 	)
 )
 

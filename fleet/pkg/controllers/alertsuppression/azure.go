@@ -231,15 +231,16 @@ func newEventHubProducer(fullyQualifiedNamespace, eventHub string, credential az
 	return &eventHubProducer{client: client}, nil
 }
 
-func (p *eventHubProducer) send(ctx context.Context, events [][]byte) error {
+// send pushes a single event, in its own batch. Sending one event per
+// batch avoids the Event Hub batch size limits entirely; the compensator
+// never accumulates enough events for batching to pay off anyway.
+func (p *eventHubProducer) send(ctx context.Context, event []byte) error {
 	batch, err := p.client.NewEventDataBatch(ctx, nil)
 	if err != nil {
 		return err
 	}
-	for _, body := range events {
-		if err := batch.AddEventData(&azeventhubs.EventData{Body: body}, nil); err != nil {
-			return err
-		}
+	if err := batch.AddEventData(&azeventhubs.EventData{Body: event}, nil); err != nil {
+		return err
 	}
 	return p.client.SendEventDataBatch(ctx, batch, nil)
 }

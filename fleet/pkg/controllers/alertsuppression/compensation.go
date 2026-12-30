@@ -17,6 +17,7 @@ package alertsuppression
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -68,6 +69,13 @@ const (
 	commonAlertSchemaID = "azureMonitorCommonAlertSchemaJSON"
 )
 
+// Failure operations of the compensation pass, the ops label of
+// alertsuppression_compensation_failures_total.
+const (
+	failureOpList = "list"
+	failureOpSend = "send"
+)
+
 // suppressedAlertQuerier pulls fired alerts Azure marked as suppressed,
 // from one Azure Monitor Workspace scope.
 type suppressedAlertQuerier interface {
@@ -76,9 +84,10 @@ type suppressedAlertQuerier interface {
 	list(ctx context.Context, amwResourceID string, since time.Time) ([]alertRecord, error)
 }
 
-// eventProducer pushes alert events onto the alert events Event Hub.
+// eventProducer pushes alert events onto the alert events Event Hub, one
+// event per send.
 type eventProducer interface {
-	send(ctx context.Context, events [][]byte) error
+	send(ctx context.Context, event []byte) error
 	close() error
 }
 
@@ -163,7 +172,7 @@ func (c *compensator) compensate(ctx context.Context, logger logr.Logger, ruleSc
 	for _, amw := range c.amws {
 		alerts, err := c.alerts.list(ctx, amw.amwResourceID, since)
 		if err != nil {
-			compensationFailures.WithLabelValues(amw.name).Inc()
+			compensationFailures.WithLabelValues(amw.name, failureOpList).Inc()
 			return fmt.Errorf("listing suppressed alerts of scope %q: %w", amw.name, err)
 		}
 		for _, alert := range alerts {
@@ -182,12 +191,11 @@ func (c *compensator) compensate(ctx context.Context, logger logr.Logger, ruleSc
 		return nil
 	}
 
-	type pending struct {
-		alertID string
-		event   []byte
-		scope   string
-	}
-	events := make([]pending, 0, len(candidates))
+	// Each event is sent in its own batch: the compensator never has to
+	// reason about the Event Hub batch size limits, and one failing event
+	// cannot fail the others.
+	var errs []error
+	forwarded := 0
 	for _, candidate := range candidates {
 		event, err := candidate.alert.commonAlertSchemaEvent()
 		if err != nil {
@@ -195,23 +203,20 @@ func (c *compensator) compensate(ctx context.Context, logger logr.Logger, ruleSc
 			logger.Error(err, "Cannot encode suppressed alert, skipping", "alertID", candidate.alert.Name)
 			continue
 		}
-		events = append(events, pending{alertID: candidate.alert.Name, event: event, scope: candidate.scope})
+		if err := c.producer.send(ctx, event); err != nil {
+			compensationFailures.WithLabelValues(candidate.scope, failureOpSend).Inc()
+			errs = append(errs, fmt.Errorf("forwarding alert %q: %w", candidate.alert.Name, err))
+			continue
+		}
+		c.forwarded[candidate.alert.Name] = now
+		compensationSend.WithLabelValues(candidate.scope, candidate.alert.Properties.Essentials.AlertRule).Inc()
+		forwarded++
 	}
-	if len(events) > 0 {
-		bodies := make([][]byte, 0, len(events))
-		for _, e := range events {
-			bodies = append(bodies, e.event)
-		}
-		if err := c.producer.send(ctx, bodies); err != nil {
-			for _, e := range events {
-				compensationFailures.WithLabelValues(e.scope).Inc()
-			}
-			return fmt.Errorf("pushing suppressed alerts to the event hub: %w", err)
-		}
-		for _, e := range events {
-			c.forwarded[e.alertID] = now
-		}
-		logger.Info("Forwarded suppressed alerts to the alert events hub", "count", len(events))
+	if len(errs) > 0 {
+		return fmt.Errorf("forwarding suppressed alerts to the event hub: %w", errors.Join(errs...))
+	}
+	if forwarded > 0 {
+		logger.Info("Forwarded suppressed alerts to the alert events hub", "count", forwarded)
 	}
 
 	c.prune(now)

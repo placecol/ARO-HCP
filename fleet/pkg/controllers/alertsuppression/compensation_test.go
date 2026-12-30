@@ -46,18 +46,23 @@ func (f *fakeSuppressedAlertQuerier) list(_ context.Context, _ string, since tim
 	return f.alerts, nil
 }
 
-// fakeEventProducer records the pushed events.
+// fakeEventProducer records the pushed events. When err is set it fails
+// every send, except when failOn (1-based send index) is set, in which
+// case only that send fails.
 type fakeEventProducer struct {
 	events [][]byte
 	err    error
+	failOn int
+	sends  int
 	closed bool
 }
 
-func (f *fakeEventProducer) send(_ context.Context, events [][]byte) error {
-	if f.err != nil {
+func (f *fakeEventProducer) send(_ context.Context, event []byte) error {
+	f.sends++
+	if f.err != nil && (f.failOn == 0 || f.failOn == f.sends) {
 		return f.err
 	}
-	f.events = append(f.events, events...)
+	f.events = append(f.events, event)
 	return nil
 }
 
@@ -112,7 +117,10 @@ func TestCompensateForwardsCatalogedAlerts(t *testing.T) {
 	producer := &fakeEventProducer{}
 	compensation := newTestCompensator(querier, producer)
 
+	sends := compensationSend.WithLabelValues(testScope, testAlertRule)
+	beforeSends := promtestutil.ToFloat64(sends)
 	require.NoError(t, compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now))
+	require.Equal(t, beforeSends+1, promtestutil.ToFloat64(sends), "the forwarded alert counts once, labeled by scope and alert rule")
 
 	require.Len(t, producer.events, 1, "only the alert of a cataloged rule is forwarded")
 	require.WithinDuration(t, now.Add(-compensationLookback), querier.since, time.Second, "the alerts pull is scoped to the lookback")
@@ -184,17 +192,59 @@ func TestCompensateFailuresAreCountedAndRetried(t *testing.T) {
 	producer := &fakeEventProducer{err: errors.New("event hub unavailable")}
 	compensation := newTestCompensator(querier, producer)
 	rules := catalogedRules(testAlertRule, testScope)
-	failures := compensationFailures.WithLabelValues(testScope)
-	before := promtestutil.ToFloat64(failures)
+	sendFailures := compensationFailures.WithLabelValues(testScope, failureOpSend)
+	before := promtestutil.ToFloat64(sendFailures)
+	sends := compensationSend.WithLabelValues(testScope, testAlertRule)
+	beforeSends := promtestutil.ToFloat64(sends)
 
 	require.ErrorContains(t, compensation.compensate(t.Context(), testLogger(t), rules, now), "event hub unavailable")
-	require.Equal(t, before+1, promtestutil.ToFloat64(failures), "the failure is attributed to the catalog entry's scope")
+	require.Equal(t, before+1, promtestutil.ToFloat64(sendFailures), "the send failure is attributed to the catalog entry's scope")
+	require.Equal(t, beforeSends, promtestutil.ToFloat64(sends), "a failed send does not count as forwarded")
 
 	// The alert was not recorded as forwarded, so it is retried next pass
 	// while it is still within the lookback.
 	producer.err = nil
 	require.NoError(t, compensation.compensate(t.Context(), testLogger(t), rules, now.Add(time.Minute)))
 	require.Len(t, producer.events, 1)
+	require.Equal(t, beforeSends+1, promtestutil.ToFloat64(sends), "the successful retry counts as forwarded")
+}
+
+func TestCompensateSendIsIndependentPerAlert(t *testing.T) {
+	t.Parallel()
+
+	now := mustTime(t, testClockTime)
+	querier := &fakeSuppressedAlertQuerier{alerts: []alertRecord{
+		suppressedAlert(t, "11111111-1111-1111-1111-111111111111", testAlertRule, nil),
+		suppressedAlert(t, "22222222-2222-2222-2222-222222222222", testAlertRule, nil),
+	}}
+	// Only the first send fails; the second must still be delivered.
+	producer := &fakeEventProducer{err: errors.New("event hub unavailable"), failOn: 1}
+	compensation := newTestCompensator(querier, producer)
+	sendFailures := compensationFailures.WithLabelValues(testScope, failureOpSend)
+	before := promtestutil.ToFloat64(sendFailures)
+
+	err := compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now)
+	require.ErrorContains(t, err, "11111111-1111-1111-1111-111111111111")
+	require.Len(t, producer.events, 1, "only the failing alert is not delivered")
+	require.Equal(t, "22222222-2222-2222-2222-222222222222", alertName(t, producer.events[0]))
+	require.Equal(t, before+1, promtestutil.ToFloat64(sendFailures))
+	require.Len(t, compensation.forwarded, 1, "only the delivered alert is recorded as forwarded")
+
+	// Next pass only the failed alert is retried.
+	producer.err = nil
+	require.NoError(t, compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now.Add(time.Minute)))
+	require.Len(t, producer.events, 2)
+}
+
+func alertName(t *testing.T, event []byte) string {
+	t.Helper()
+	var parsed struct {
+		Data struct {
+			Essentials commonAlertSchemaEssentials `json:"essentials"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(event, &parsed))
+	return parsed.Data.Essentials.AlertID
 }
 
 func TestCompensatePullFailuresAreAttributedToScope(t *testing.T) {
@@ -206,7 +256,7 @@ func TestCompensatePullFailuresAreAttributedToScope(t *testing.T) {
 		&fakeSuppressedAlertQuerier{err: errors.New("azure monitor unavailable")},
 		producer,
 	)
-	failures := compensationFailures.WithLabelValues(testScope)
+	failures := compensationFailures.WithLabelValues(testScope, failureOpList)
 	before := promtestutil.ToFloat64(failures)
 
 	require.ErrorContains(t, compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now), "listing suppressed alerts")
