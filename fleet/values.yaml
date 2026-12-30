@@ -43,15 +43,20 @@ alertSuppression:
   # Kusto compensation (ARO-30656): the alert suppression controller's
   # rendered rules remove the Event Hub action group that feeds Kusto along
   # with the ICM one, so the controller pulls the suppressed alerts from
-  # the Azure Monitor alerts API of each workspace and pushes them to the
-  # alert events Event Hub itself. Derived here (rather than configured in
-  # config.yaml, whose sections cannot reference sibling config keys) from
-  # the hub's own coordinates, and only in environments that deploy the
-  # hub — the same provisioning condition templates/audit-logs-eventhub.bicep
+  # the Azure Monitor alerts API of each workspace and ingests them
+  # straight into the Kusto table the Event Hub path materializes — the
+  # hub's namespace is locked down to trusted Azure services, and direct
+  # ingestion is the pattern the arobit forwarder already established.
+  # Derived here (rather than configured in config.yaml, whose sections
+  # cannot reference sibling config keys) from the cluster's own
+  # coordinates, and only in environments that deploy the alert events
+  # stream — the same provisioning condition templates/audit-logs-eventhub.bicep
   # uses. The empty strings keep the controller's flags (and compensation)
-  # off where the hub is not provisioned.
-  compensationEventHubNamespaceFqdn: '{{ if and .arobit.kusto.enabled (or .auditLogsEventHub.enabled .kusto.personalDev.enabled) }}{{ .auditLogsEventHub.namespace }}.servicebus.windows.net{{ end }}'
-  compensationEventHubName: '{{ if and .arobit.kusto.enabled (or .auditLogsEventHub.enabled .kusto.personalDev.enabled) }}{{ .alertEventsEventHub.name }}{{ end }}'
+  # off where the stream is not provisioned.
+  compensationKustoQueryUri: '{{ if and .arobit.kusto.enabled (or .auditLogsEventHub.enabled .kusto.personalDev.enabled) }}__compensationKustoQueryUri__{{ end }}'
+  compensationKustoIngestionUri: '{{ if and .arobit.kusto.enabled (or .auditLogsEventHub.enabled .kusto.personalDev.enabled) }}__compensationKustoIngestionUri__{{ end }}'
+  compensationKustoDatabase: '{{ if and .arobit.kusto.enabled (or .auditLogsEventHub.enabled .kusto.personalDev.enabled) }}{{ .kusto.monitoringEventsDatabase }}{{ end }}'
+  compensationKustoTable: "alertEvents"
 azureRegionAvailabilityZoneCount: {{ .azureRegionAvailabilityZoneCount }}
 nodePoolPlanning:
   profile: '{{ .fleet.nodePoolPlanning.profile }}'

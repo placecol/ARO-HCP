@@ -30,8 +30,10 @@ func Register(registry map[string]controllerconfig.ControllerRegistration) {
 				Scopes:                        ctx.AlertSupScopes,
 				PromRuleGroupRG:               ctx.AlertSupPromRuleGroupRG,
 				AprRG:                         ctx.AlertSupAprRG,
-				CompensationEventHubNamespace: ctx.AlertSupCompensationEventHubNamespace,
-				CompensationEventHubName:      ctx.AlertSupCompensationEventHubName,
+				CompensationKustoQueryURI:     ctx.AlertSupCompensationKustoQueryURI,
+				CompensationKustoIngestionURI: ctx.AlertSupCompensationKustoIngestionURI,
+				CompensationKustoDatabase:     ctx.AlertSupCompensationKustoDatabase,
+				CompensationKustoTable:        ctx.AlertSupCompensationKustoTable,
 			}
 			controller, err := NewController(config, ctx.FleetDBClient, ctx.AzureCredential, ctx.AzureClientOptions)
 			if err != nil {

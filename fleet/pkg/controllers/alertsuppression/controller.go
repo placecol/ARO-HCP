@@ -77,17 +77,27 @@ type Config struct {
 	// renders alert processing rules.
 	AprRG string
 
-	// CompensationEventHubNamespace is the fully qualified namespace of
-	// the alert events Event Hub that feeds Kusto (e.g.
-	// "hcp-pers-usw3test-auditlogs-eh.servicebus.windows.net"). The
-	// controller pushes suppressed alerts there to compensate for the
-	// Event Hub action group its alert processing rules remove. Empty,
-	// together with CompensationEventHubName, disables compensation.
-	CompensationEventHubNamespace string
+	// CompensationKustoQueryURI is the query endpoint of the Kusto cluster
+	// hosting the alert events table (e.g.
+	// "https://kusto-pers-usw3test.westus3.kusto.windows.net"). The
+	// controller ingests alerts its suppressions hide from Kusto straight
+	// into that table. Empty, together with the other compensation fields,
+	// disables compensation.
+	CompensationKustoQueryURI string
 
-	// CompensationEventHubName is the name of the alert events Event Hub
-	// inside CompensationEventHubNamespace.
-	CompensationEventHubName string
+	// CompensationKustoIngestionURI is the cluster's data ingestion
+	// endpoint (e.g. "https://ingest-kusto-pers-usw3test.westus3.kusto.windows.net").
+	CompensationKustoIngestionURI string
+
+	// CompensationKustoDatabase is the database holding the alert events
+	// table (e.g. MonitoringEvents).
+	CompensationKustoDatabase string
+
+	// CompensationKustoTable is the table the normal alert events Event
+	// Hub ingestion path materializes; compensation writes there so the
+	// two paths are interchangeable downstream. Defaults to
+	// DefaultCompensationTable.
+	CompensationKustoTable string
 }
 
 // Controller periodically reconciles operator-declared alert suppression
@@ -137,7 +147,7 @@ func NewController(
 	clientOptions *policy.ClientOptions,
 ) (*Controller, error) {
 	if len(config.Scopes) == 0 && config.PromRuleGroupRG == "" && config.AprRG == "" {
-		if config.CompensationEventHubNamespace != "" || config.CompensationEventHubName != "" {
+		if config.CompensationKustoQueryURI != "" || config.CompensationKustoIngestionURI != "" || config.CompensationKustoDatabase != "" {
 			return nil, fmt.Errorf("alert suppression kusto compensation requires alert suppression to be configured")
 		}
 		return &Controller{
@@ -175,15 +185,19 @@ func NewController(
 	}
 
 	var compensation *compensator
-	if config.CompensationEventHubNamespace != "" || config.CompensationEventHubName != "" {
-		if config.CompensationEventHubNamespace == "" || config.CompensationEventHubName == "" {
-			return nil, fmt.Errorf("alert suppression compensation requires both the event hub namespace and name")
+	if config.CompensationKustoQueryURI != "" || config.CompensationKustoIngestionURI != "" || config.CompensationKustoDatabase != "" {
+		if config.CompensationKustoQueryURI == "" || config.CompensationKustoIngestionURI == "" || config.CompensationKustoDatabase == "" {
+			return nil, fmt.Errorf("alert suppression compensation requires the kusto query URI, ingestion URI and database")
 		}
 		querier, err := newArmAlertsQuerier(credential, clientOptions)
 		if err != nil {
 			return nil, err
 		}
-		producer, err := newEventHubProducer(config.CompensationEventHubNamespace, config.CompensationEventHubName, credential)
+		table := config.CompensationKustoTable
+		if table == "" {
+			table = DefaultCompensationTable
+		}
+		store, err := newKustoAlertStore(config.CompensationKustoQueryURI, config.CompensationKustoIngestionURI, config.CompensationKustoDatabase, table, credential)
 		if err != nil {
 			return nil, err
 		}
@@ -191,7 +205,7 @@ func NewController(
 		for _, scope := range scopes {
 			amws = append(amws, amwScope(scope))
 		}
-		compensation = newCompensator(querier, producer, amws)
+		compensation = newCompensator(querier, store, amws)
 	}
 
 	pollInterval := config.PollInterval
@@ -284,7 +298,7 @@ func (c *Controller) Run(ctx context.Context) {
 	if c.compensation != nil {
 		defer func() {
 			if err := c.compensation.close(); err != nil {
-				logger.Error(err, "Failed to close the alert events hub producer")
+				logger.Error(err, "Failed to close the kusto alert events store")
 			}
 		}()
 	}

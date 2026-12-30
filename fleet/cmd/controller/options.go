@@ -78,8 +78,10 @@ type RawControllerOptions struct {
 	AlertSupPromRuleGroupRG string
 	AlertSupAprRG           string
 
-	AlertSupCompensationEventHubNamespace string
-	AlertSupCompensationEventHubName      string
+	AlertSupCompensationKustoQueryURI     string
+	AlertSupCompensationKustoIngestionURI string
+	AlertSupCompensationKustoDatabase     string
+	AlertSupCompensationKustoTable        string
 
 	NodePoolProfile string
 
@@ -115,8 +117,10 @@ func BindControllerOptions(opts *RawControllerOptions, cmd *cobra.Command) error
 	cmd.Flags().StringArrayVar(&opts.AlertSupScopeAMWs, "alert-suppression-scope", opts.AlertSupScopeAMWs, "Alert suppression scope mapping '<scope>=<azure monitor workspace resource ID>' (e.g. hcps=/subscriptions/.../microsoft.monitor/accounts/hcps-eastus). Can be specified multiple times; at least one is required to enable the controller.")
 	cmd.Flags().StringVar(&opts.AlertSupPromRuleGroupRG, "alert-suppression-rule-groups-resource-group", opts.AlertSupPromRuleGroupRG, "Regional resource group hosting the Prometheus rule groups (the alert rule catalog source); the controller only reads from it.")
 	cmd.Flags().StringVar(&opts.AlertSupAprRG, "alert-suppression-apr-resource-group", opts.AlertSupAprRG, "Dedicated resource group where the controller renders alert processing rules (suppression actual state).")
-	cmd.Flags().StringVar(&opts.AlertSupCompensationEventHubNamespace, "alert-suppression-compensation-event-hub-namespace", opts.AlertSupCompensationEventHubNamespace, "Fully qualified namespace of the alert events Event Hub that feeds Kusto (e.g. hcp-pers-westus3-auditlogs-eh.servicebus.windows.net). The controller pushes alerts its suppressions hide from the hub, pulled from the Azure Monitor alerts API of each configured workspace. Required together with --alert-suppression-compensation-event-hub-name to enable Kusto compensation.")
-	cmd.Flags().StringVar(&opts.AlertSupCompensationEventHubName, "alert-suppression-compensation-event-hub-name", opts.AlertSupCompensationEventHubName, "Name of the alert events Event Hub inside the compensation namespace (e.g. metric-alerts). Required together with --alert-suppression-compensation-event-hub-namespace to enable Kusto compensation.")
+	cmd.Flags().StringVar(&opts.AlertSupCompensationKustoQueryURI, "alert-suppression-compensation-kusto-query-uri", opts.AlertSupCompensationKustoQueryURI, "Query endpoint of the Kusto cluster hosting the alert events table (e.g. https://kusto-pers-usw3test.westus3.kusto.windows.net). The controller ingests alerts its suppressions hide from Kusto straight into that table. Required together with the other compensation flags to enable Kusto compensation.")
+	cmd.Flags().StringVar(&opts.AlertSupCompensationKustoIngestionURI, "alert-suppression-compensation-kusto-ingestion-uri", opts.AlertSupCompensationKustoIngestionURI, "Data ingestion endpoint of the compensation Kusto cluster (e.g. https://ingest-kusto-pers-usw3test.westus3.kusto.windows.net).")
+	cmd.Flags().StringVar(&opts.AlertSupCompensationKustoDatabase, "alert-suppression-compensation-kusto-database", opts.AlertSupCompensationKustoDatabase, "Kusto database holding the alert events table (e.g. MonitoringEvents).")
+	cmd.Flags().StringVar(&opts.AlertSupCompensationKustoTable, "alert-suppression-compensation-kusto-table", opts.AlertSupCompensationKustoTable, "Kusto table the normal alert events Event Hub ingestion path materializes; compensation writes there. Defaults to alertEvents.")
 	cmd.Flags().StringVar(&opts.NodePoolProfile, "nodepool-profile", opts.NodePoolProfile, "Shadow-only node pool tier profile (ci, development, integration, production); empty disables reporting. Never mutates pools.")
 	cmd.Flags().IntVar(&opts.AzureRegionAvailabilityZoneCount, "azure-region-availability-zone-count", opts.AzureRegionAvailabilityZoneCount, fmt.Sprintf("Number of availability zones the region offers. Node pool planning fails if this is below %d.", compute.RequiredAvailabilityZones))
 	for _, flag := range []string{
@@ -202,12 +206,15 @@ func (o *RawControllerOptions) Validate(ctx context.Context) (*ValidatedControll
 		}
 	}
 
-	// Kusto compensation: both halves of the Event Hub address, or neither.
-	if (o.AlertSupCompensationEventHubNamespace != "") != (o.AlertSupCompensationEventHubName != "") {
-		return nil, utils.TrackError(fmt.Errorf("--alert-suppression-compensation-event-hub-namespace and --alert-suppression-compensation-event-hub-name must be set together"))
-	}
-	if o.AlertSupCompensationEventHubNamespace != "" && len(alertSupScopes) == 0 {
-		return nil, utils.TrackError(fmt.Errorf("--alert-suppression-compensation-event-hub-namespace requires alert suppression to be configured"))
+	// Kusto compensation: the whole endpoint/database triple, or nothing.
+	// The table flag is optional and carries a default.
+	if o.AlertSupCompensationKustoQueryURI != "" || o.AlertSupCompensationKustoIngestionURI != "" || o.AlertSupCompensationKustoDatabase != "" {
+		if o.AlertSupCompensationKustoQueryURI == "" || o.AlertSupCompensationKustoIngestionURI == "" || o.AlertSupCompensationKustoDatabase == "" {
+			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-compensation-kusto-query-uri, --alert-suppression-compensation-kusto-ingestion-uri and --alert-suppression-compensation-kusto-database must be set together"))
+		}
+		if len(alertSupScopes) == 0 {
+			return nil, utils.TrackError(fmt.Errorf("--alert-suppression-compensation-kusto-query-uri requires alert suppression to be configured"))
+		}
 	}
 
 	var nodePoolProfile *compute.Profile
@@ -275,8 +282,10 @@ type controllerOptions struct {
 	alertSupPromRuleGroupRG string
 	alertSupAprRG           string
 
-	alertSupCompensationEventHubNamespace string
-	alertSupCompensationEventHubName      string
+	alertSupCompensationKustoQueryURI     string
+	alertSupCompensationKustoIngestionURI string
+	alertSupCompensationKustoDatabase     string
+	alertSupCompensationKustoTable        string
 }
 
 type ControllerOptions struct {
@@ -350,8 +359,10 @@ func (o *ValidatedControllerOptions) Complete(ctx context.Context) (*ControllerO
 			alertSupScopes:                        o.alertSupScopes,
 			alertSupPromRuleGroupRG:               o.AlertSupPromRuleGroupRG,
 			alertSupAprRG:                         o.AlertSupAprRG,
-			alertSupCompensationEventHubNamespace: o.AlertSupCompensationEventHubNamespace,
-			alertSupCompensationEventHubName:      o.AlertSupCompensationEventHubName,
+			alertSupCompensationKustoQueryURI:     o.AlertSupCompensationKustoQueryURI,
+			alertSupCompensationKustoIngestionURI: o.AlertSupCompensationKustoIngestionURI,
+			alertSupCompensationKustoDatabase:     o.AlertSupCompensationKustoDatabase,
+			alertSupCompensationKustoTable:        o.AlertSupCompensationKustoTable,
 		},
 	}, nil
 }
@@ -393,8 +404,10 @@ func (o *ControllerOptions) Run(ctx context.Context) error {
 		AlertSupPromRuleGroupRG: o.alertSupPromRuleGroupRG,
 		AlertSupAprRG:           o.alertSupAprRG,
 
-		AlertSupCompensationEventHubNamespace: o.alertSupCompensationEventHubNamespace,
-		AlertSupCompensationEventHubName:      o.alertSupCompensationEventHubName,
+		AlertSupCompensationKustoQueryURI:     o.alertSupCompensationKustoQueryURI,
+		AlertSupCompensationKustoIngestionURI: o.alertSupCompensationKustoIngestionURI,
+		AlertSupCompensationKustoDatabase:     o.alertSupCompensationKustoDatabase,
+		AlertSupCompensationKustoTable:        o.alertSupCompensationKustoTable,
 	}
 	return mgr.Run(ctx)
 }

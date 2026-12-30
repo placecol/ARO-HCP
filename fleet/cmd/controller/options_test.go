@@ -157,16 +157,18 @@ func TestValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "kusto compensation accepts the event hub pair",
+			name: "kusto compensation accepts the full endpoint and database set",
 			modify: func(opts *RawControllerOptions) {
-				opts.AlertSupCompensationEventHubNamespace = "ns.servicebus.windows.net"
-				opts.AlertSupCompensationEventHubName = "metric-alerts"
+				opts.AlertSupCompensationKustoQueryURI = "https://kusto.example.com"
+				opts.AlertSupCompensationKustoIngestionURI = "https://ingest-kusto.example.com"
+				opts.AlertSupCompensationKustoDatabase = "MonitoringEvents"
+				opts.AlertSupCompensationKustoTable = "alertEvents"
 			},
 		},
 		{
-			name: "kusto compensation requires both event hub halves",
+			name: "kusto compensation requires the whole endpoint and database set",
 			modify: func(opts *RawControllerOptions) {
-				opts.AlertSupCompensationEventHubName = "metric-alerts"
+				opts.AlertSupCompensationKustoQueryURI = "https://kusto.example.com"
 			},
 			wantErr:     true,
 			errContains: "must be set together",
@@ -175,8 +177,9 @@ func TestValidate(t *testing.T) {
 			name: "kusto compensation requires alert suppression",
 			modify: func(opts *RawControllerOptions) {
 				clearAlertSup(opts)
-				opts.AlertSupCompensationEventHubNamespace = "ns.servicebus.windows.net"
-				opts.AlertSupCompensationEventHubName = "metric-alerts"
+				opts.AlertSupCompensationKustoQueryURI = "https://kusto.example.com"
+				opts.AlertSupCompensationKustoIngestionURI = "https://ingest-kusto.example.com"
+				opts.AlertSupCompensationKustoDatabase = "MonitoringEvents"
 			},
 			wantErr:     true,
 			errContains: "requires alert suppression to be configured",

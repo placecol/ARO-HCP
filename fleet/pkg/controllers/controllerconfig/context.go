@@ -48,8 +48,10 @@ type ControllerContext struct {
 	AlertSupPromRuleGroupRG string
 	AlertSupAprRG           string
 
-	AlertSupCompensationEventHubNamespace string
-	AlertSupCompensationEventHubName      string
+	AlertSupCompensationKustoQueryURI     string
+	AlertSupCompensationKustoIngestionURI string
+	AlertSupCompensationKustoDatabase     string
+	AlertSupCompensationKustoTable        string
 
 	FleetInformers                      fleetinformers.FleetInformers
 	UnionKubeApplierInformers           *unionkubeapplierinformers.UnionKubeApplierInformers

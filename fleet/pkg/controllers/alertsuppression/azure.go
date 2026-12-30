@@ -25,7 +25,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/messaging/azeventhubs/v2"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertprocessingrules/armalertprocessingrules"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/alertsmanagement/armalertsmanagement"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/prometheusrulegroups/armprometheusrulegroups"
@@ -215,43 +214,6 @@ func suppressedRecord(alert armalertsmanagement.Alert) (alertRecord, bool) {
 		},
 	}
 	return record, true
-}
-
-// eventHubProducer pushes alert events onto the alert events Event Hub
-// that feeds Kusto. It is the compensating replacement for the Event Hub
-// action group a suppression's alert processing rules remove.
-type eventHubProducer struct {
-	client *azeventhubs.ProducerClient
-}
-
-var _ eventProducer = &eventHubProducer{}
-
-func newEventHubProducer(fullyQualifiedNamespace, eventHub string, credential azcore.TokenCredential) (*eventHubProducer, error) {
-	client, err := azeventhubs.NewProducerClient(fullyQualifiedNamespace, eventHub, credential, nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating event hub producer client: %w", err)
-	}
-	return &eventHubProducer{client: client}, nil
-}
-
-// send pushes a single event, in its own batch. Sending one event per
-// batch avoids the Event Hub batch size limits entirely; the compensator
-// never accumulates enough events for batching to pay off anyway.
-func (p *eventHubProducer) send(ctx context.Context, event []byte) error {
-	batch, err := p.client.NewEventDataBatch(ctx, nil)
-	if err != nil {
-		return err
-	}
-	if err := batch.AddEventData(&azeventhubs.EventData{Body: event}, nil); err != nil {
-		return err
-	}
-	return p.client.SendEventDataBatch(ctx, batch, nil)
-}
-
-func (p *eventHubProducer) close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return p.client.Close(ctx)
 }
 
 func isNotFound(err error) bool {

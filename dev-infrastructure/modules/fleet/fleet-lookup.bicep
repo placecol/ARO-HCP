@@ -48,6 +48,7 @@ resource managedIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-
 
 output tenantId string = tenant().tenantId
 output msiClientId string = managedIdentity.properties.clientId
+output fleetPrincipalId string = managedIdentity.properties.principalId
 
 //
 //   C O S M O S D B   L O O K U P

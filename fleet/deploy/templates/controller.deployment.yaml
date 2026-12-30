@@ -73,11 +73,15 @@ spec:
         - "{{ .Values.alertSuppression.ruleGroupsResourceGroup }}"
         - "--alert-suppression-apr-resource-group"
         - "{{ .Values.alertSuppression.aprResourceGroup }}"
-        {{- if .Values.alertSuppression.compensationEventHubNamespaceFqdn }}
-        - "--alert-suppression-compensation-event-hub-namespace"
-        - "{{ .Values.alertSuppression.compensationEventHubNamespaceFqdn }}"
-        - "--alert-suppression-compensation-event-hub-name"
-        - "{{ .Values.alertSuppression.compensationEventHubName }}"
+        {{- if .Values.alertSuppression.compensationKustoQueryUri }}
+        - "--alert-suppression-compensation-kusto-query-uri"
+        - "{{ .Values.alertSuppression.compensationKustoQueryUri }}"
+        - "--alert-suppression-compensation-kusto-ingestion-uri"
+        - "{{ .Values.alertSuppression.compensationKustoIngestionUri }}"
+        - "--alert-suppression-compensation-kusto-database"
+        - "{{ .Values.alertSuppression.compensationKustoDatabase }}"
+        - "--alert-suppression-compensation-kusto-table"
+        - "{{ .Values.alertSuppression.compensationKustoTable }}"
         {{- end }}
         - "--nodepool-profile"
         - "{{ .Values.nodePoolPlanning.profile }}"

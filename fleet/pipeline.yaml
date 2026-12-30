@@ -57,6 +57,86 @@ resourceGroups:
     parameters: ../dev-infrastructure/configurations/kusto-lookup.tmpl.bicepparam
     deploymentLevel: ResourceGroup
     outputOnly: true
+  # Kusto compensation (ARO-30656): the alert suppression controller needs
+  # the query and ingestion endpoints of the Kusto cluster that hosts the
+  # alert events table, plus Viewer (to read the table for de-duplication)
+  # and Ingestor (to write the alerts its suppressions hide from the Event
+  # Hub) on the alert events database. The personal dev cluster hosts the
+  # table where kusto.personalDev.enabled routes the EventHub streams to
+  # it, the shared cluster otherwise. The conditional tags are hidden in
+  # comments like in region-pipeline.yaml: the raw file must stay valid
+  # YAML for the tooling that parses pipeline files without rendering.
+  # {{ if .kusto.personalDev.enabled }}
+- name: alertsKusto
+  resourceGroup: '{{ .kusto.personalDev.rg }}'
+  subscription: '{{ .svc.subscription.key }}'
+  steps:
+  - name: kusto-lookup
+    action: ARM
+    template: ../dev-infrastructure/templates/kusto-lookup.bicep
+    parameters: ../dev-infrastructure/configurations/kusto-alert-events-lookup-pers.tmpl.bicepparam
+    deploymentLevel: ResourceGroup
+    outputOnly: true
+  - name: fleet-alert-events-access
+    action: ARM
+    template: ../dev-infrastructure/templates/kusto-alert-events-access.bicep
+    parameters: ../dev-infrastructure/configurations/kusto-alert-events-access.tmpl.bicepparam
+    deploymentLevel: ResourceGroup
+    variables:
+    - name: kustoResourceId
+      input:
+        resourceGroup: alertsKusto
+        step: kusto-lookup
+        name: kustoResourceId
+    - name: fleetPrincipalId
+      input:
+        resourceGroup: service
+        step: output
+        name: fleetPrincipalId
+    automatedRetry:
+      errorContainsAny:
+      - "AAD principal was not found"
+      maximumRetryCount: 7
+      durationBetweenRetries: 1m
+    dependsOn:
+    - resourceGroup: service
+      step: output
+  # {{ else }}
+- name: alertsKusto
+  resourceGroup: '{{ .kusto.rg }}'
+  subscription: '{{ .global.subscription.key }}'
+  steps:
+  - name: kusto-lookup
+    action: ARM
+    template: ../dev-infrastructure/templates/kusto-lookup.bicep
+    parameters: ../dev-infrastructure/configurations/kusto-alert-events-lookup-shared.tmpl.bicepparam
+    deploymentLevel: ResourceGroup
+    outputOnly: true
+  - name: fleet-alert-events-access
+    action: ARM
+    template: ../dev-infrastructure/templates/kusto-alert-events-access.bicep
+    parameters: ../dev-infrastructure/configurations/kusto-alert-events-access.tmpl.bicepparam
+    deploymentLevel: ResourceGroup
+    variables:
+    - name: kustoResourceId
+      input:
+        resourceGroup: alertsKusto
+        step: kusto-lookup
+        name: kustoResourceId
+    - name: fleetPrincipalId
+      input:
+        resourceGroup: service
+        step: output
+        name: fleetPrincipalId
+    automatedRetry:
+      errorContainsAny:
+      - "AAD principal was not found"
+      maximumRetryCount: 7
+      durationBetweenRetries: 1m
+    dependsOn:
+    - resourceGroup: service
+      step: output
+  # {{ end }}
 - name: service
   resourceGroup: '{{ .svc.rg }}'
   subscription: '{{ .svc.subscription.key }}'
@@ -104,6 +184,14 @@ resourceGroups:
         resourceGroup: service
         step: output
         name: imagePullerMsiTenantId
+      compensationKustoQueryUri:
+        resourceGroup: alertsKusto
+        step: kusto-lookup
+        name: kustoUri
+      compensationKustoIngestionUri:
+        resourceGroup: alertsKusto
+        step: kusto-lookup
+        name: kustoDataIngestionUri
       svcAzureMonitorWorkspaceId:
         resourceGroup: service
         step: output
