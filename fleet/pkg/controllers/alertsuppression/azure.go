@@ -142,9 +142,13 @@ func (q *armAlertsQuerier) list(ctx context.Context, amwResourceID string, since
 	if err != nil {
 		return nil, err
 	}
-	// The pull window is half an hour; the API permits custom time ranges
-	// within 30 days of the query time.
-	timeRange := fmt.Sprintf("%s/%s", since.UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339))
+	// The API's customTimeRange is documented only as "<start>/<end>
+	// ISO-8601" without saying which timestamp it applies to; probes
+	// against a live workspace show it filtering correctly at minute
+	// granularity (on instances where fired == lastModified). The start is
+	// padded to guard against boundary and clock-skew edge cases in the
+	// undocumented service-side comparison.
+	timeRange := fmt.Sprintf("%s/%s", since.Add(-5*time.Minute).UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339))
 	pager := client.NewGetAllPager(&armalertsmanagement.AlertsClientGetAllOptions{
 		MonitorCondition: to.Ptr(armalertsmanagement.MonitorConditionFired),
 		CustomTimeRange:  &timeRange,
@@ -179,7 +183,7 @@ func suppressedRecord(alert armalertsmanagement.Alert) (alertRecord, bool) {
 		return alertRecord{}, false
 	}
 	essentials := properties.Essentials
-	if essentials.AlertRule == nil || essentials.StartDateTime == nil ||
+	if alert.Name == nil || essentials.StartDateTime == nil ||
 		essentials.ActionStatus == nil || essentials.ActionStatus.IsSuppressed == nil || !*essentials.ActionStatus.IsSuppressed {
 		return alertRecord{}, false
 	}
@@ -198,7 +202,6 @@ func suppressedRecord(alert armalertsmanagement.Alert) (alertRecord, bool) {
 		Name: deref(alert.Name),
 		Properties: alertProperties{
 			Essentials: alertEssentials{
-				AlertRule:                        deref(essentials.AlertRule),
 				Severity:                         string(*essentials.Severity),
 				SignalType:                       string(*essentials.SignalType),
 				MonitorCondition:                 string(*essentials.MonitorCondition),

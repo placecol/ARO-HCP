@@ -71,16 +71,18 @@ func (f *fakeEventProducer) close() error {
 	return nil
 }
 
-func suppressedAlert(t *testing.T, id, alertRule string, alertContext any) alertRecord {
+// suppressedAlert builds an alert record shaped like the real ones: Name
+// is the "<rule group>/<alert name>" identity the catalog matches on, ID
+// is the unique per-instance resource ID.
+func suppressedAlert(t *testing.T, guid, alertRuleName string, alertContext any) alertRecord {
 	t.Helper()
 	contextJSON, err := json.Marshal(alertContext)
 	require.NoError(t, err)
 	return alertRecord{
-		ID:   "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.AlertsManagement/alerts/" + id,
-		Name: id,
+		ID:   "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.AlertsManagement/alerts/" + guid,
+		Name: alertRuleName,
 		Properties: alertProperties{
 			Essentials: alertEssentials{
-				AlertRule:          alertRule,
 				Severity:           "Sev3",
 				SignalType:         "Metric",
 				MonitorCondition:   "Fired",
@@ -110,16 +112,17 @@ func TestCompensateForwardsCatalogedAlerts(t *testing.T) {
 	t.Parallel()
 
 	now := mustTime(t, testClockTime)
+	forwardScope, forwardRule := "forward-scope", "kube-forward-rules/Forwarded"
 	querier := &fakeSuppressedAlertQuerier{alerts: []alertRecord{
-		suppressedAlert(t, "11111111-1111-1111-1111-111111111111", testAlertRule, map[string]any{"clusterID": "cluster-one"}),
+		suppressedAlert(t, "11111111-1111-1111-1111-111111111111", forwardRule, map[string]any{"clusterID": "cluster-one"}),
 		suppressedAlert(t, "22222222-2222-2222-2222-222222222222", "other/UncatalogedRule", nil),
 	}}
 	producer := &fakeEventProducer{}
 	compensation := newTestCompensator(querier, producer)
 
-	sends := compensationSend.WithLabelValues(testScope, testAlertRule)
+	sends := compensationSend.WithLabelValues(forwardScope, forwardRule)
 	beforeSends := promtestutil.ToFloat64(sends)
-	require.NoError(t, compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now))
+	require.NoError(t, compensation.compensate(t.Context(), testLogger(t), catalogedRules(forwardRule, forwardScope), now))
 	require.Equal(t, beforeSends+1, promtestutil.ToFloat64(sends), "the forwarded alert counts once, labeled by scope and alert rule")
 
 	require.Len(t, producer.events, 1, "only the alert of a cataloged rule is forwarded")
@@ -138,7 +141,7 @@ func TestCompensateForwardsCatalogedAlerts(t *testing.T) {
 	// The Common Alert Schema's alertId is the full ARM resource ID, so
 	// compensated records group together with normal-path records.
 	require.Equal(t, "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.AlertsManagement/alerts/11111111-1111-1111-1111-111111111111", event.Data.Essentials.AlertID)
-	require.Equal(t, testAlertRule, event.Data.Essentials.AlertRule)
+	require.Equal(t, forwardRule, event.Data.Essentials.AlertRule)
 	require.Equal(t, "Fired", event.Data.Essentials.MonitorCondition)
 	require.Equal(t, "2026-11-30T11:00:00Z", event.Data.Essentials.FiredDateTime)
 	require.Equal(t, []string{"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test-rg/providers/Microsoft.ContainerService/managedClusters/cluster-one"}, event.Data.Essentials.AlertTargetIDs)
@@ -188,19 +191,44 @@ func TestCompensateDeduplicatesAndAgesOut(t *testing.T) {
 	require.Empty(t, compensation.forwarded, "the dedup entry is pruned once it ages past the lookback")
 }
 
+func TestCompensateDeduplicatesPerInstance(t *testing.T) {
+	t.Parallel()
+
+	now := mustTime(t, testClockTime)
+	// One rule firing, mirrored by the two HA Prometheus replicas: same
+	// name, distinct instance IDs. The normal Event Hub path delivers one
+	// event per instance, so compensation must forward both; only a
+	// previously forwarded instance is deduplicated.
+	querier := &fakeSuppressedAlertQuerier{alerts: []alertRecord{
+		suppressedAlert(t, "11111111-1111-1111-1111-111111111111", testAlertRule, nil),
+		suppressedAlert(t, "22222222-2222-2222-2222-222222222222", testAlertRule, nil),
+	}}
+	producer := &fakeEventProducer{}
+	compensation := newTestCompensator(querier, producer)
+
+	require.NoError(t, compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now))
+	require.Len(t, producer.events, 2, "both instances of the same rule are forwarded")
+
+	// A second pass forwards nothing new.
+	require.NoError(t, compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now.Add(time.Minute)))
+	require.Len(t, producer.events, 2)
+}
+
 func TestCompensateFailuresAreCountedAndRetried(t *testing.T) {
 	t.Parallel()
 
 	now := mustTime(t, testClockTime)
+	retryScope, retryRule := "retry-scope", "kube-retry-rules/Retry"
 	querier := &fakeSuppressedAlertQuerier{alerts: []alertRecord{
-		suppressedAlert(t, "11111111-1111-1111-1111-111111111111", testAlertRule, nil),
+		suppressedAlert(t, "11111111-1111-1111-1111-111111111111", retryRule, nil),
 	}}
 	producer := &fakeEventProducer{err: errors.New("event hub unavailable")}
 	compensation := newTestCompensator(querier, producer)
-	rules := catalogedRules(testAlertRule, testScope)
-	sendFailures := compensationFailures.WithLabelValues(testScope, failureOpSend)
+
+	rules := catalogedRules(retryRule, retryScope)
+	sendFailures := compensationFailures.WithLabelValues(retryScope, failureOpSend)
 	before := promtestutil.ToFloat64(sendFailures)
-	sends := compensationSend.WithLabelValues(testScope, testAlertRule)
+	sends := compensationSend.WithLabelValues(retryScope, retryRule)
 	beforeSends := promtestutil.ToFloat64(sends)
 
 	require.ErrorContains(t, compensation.compensate(t.Context(), testLogger(t), rules, now), "event hub unavailable")
@@ -226,10 +254,10 @@ func TestCompensateSendIsIndependentPerAlert(t *testing.T) {
 	// Only the first send fails; the second must still be delivered.
 	producer := &fakeEventProducer{err: errors.New("event hub unavailable"), failOn: 1}
 	compensation := newTestCompensator(querier, producer)
-	sendFailures := compensationFailures.WithLabelValues(testScope, failureOpSend)
+	sendFailures := compensationFailures.WithLabelValues("independent-scope", failureOpSend)
 	before := promtestutil.ToFloat64(sendFailures)
 
-	err := compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now)
+	err := compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, "independent-scope"), now)
 	require.ErrorContains(t, err, "11111111-1111-1111-1111-111111111111")
 	require.Len(t, producer.events, 1, "only the failing alert is not delivered")
 	require.Equal(t, "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.AlertsManagement/alerts/22222222-2222-2222-2222-222222222222", alertName(t, producer.events[0]))
@@ -262,6 +290,8 @@ func TestCompensatePullFailuresAreAttributedToScope(t *testing.T) {
 		&fakeSuppressedAlertQuerier{err: errors.New("azure monitor unavailable")},
 		producer,
 	)
+	// List failures are attributed to the workspace's scope (the
+	// compensator's configured AMW), not to the catalog map.
 	failures := compensationFailures.WithLabelValues(testScope, failureOpList)
 	before := promtestutil.ToFloat64(failures)
 

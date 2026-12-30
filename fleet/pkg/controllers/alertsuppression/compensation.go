@@ -52,14 +52,16 @@ import (
 // de-duplication is also required on the Kusto side.
 
 const (
-	// compensationLookback bounds the alerts pull: only fired suppressed
-	// alerts that started within the lookback are compensated. The normal
-	// Event Hub stream delivers an alert's fired record once, at firing
-	// time, so compensation only needs to cover the gap between firing and
-	// the controller noticing (normally one or two poll intervals); the
-	// half hour covers transient API failures and short controller
-	// outages. It is also the feature's recovery horizon: an alert that
-	// ages past the lookback before a successful push is not recovered.
+	// compensationLookback bounds the alerts pull window and the dedup
+	// entry lifetime. The normal Event Hub stream delivers an alert's fired
+	// record once, at firing time, so compensation only needs to cover the
+	// gap between firing and the controller noticing (normally one or two
+	// poll intervals); the half hour covers transient API failures and
+	// short controller outages. It is also the feature's recovery horizon:
+	// an alert that ages past the lookback before a successful push is not
+	// recovered. The window is applied server-side by the alerts API (with
+	// a small pad; see armAlertsQuerier), so alerts the API considers
+	// recently-modified but long-fired may also qualify.
 	compensationLookback = 30 * time.Minute
 
 	// commonAlertSchemaID identifies the payload shape pushed to the alert
@@ -127,7 +129,11 @@ func (c *compensator) close() error {
 }
 
 // alertRecord is one pulled alert, normalized from the Azure Monitor
-// alerts API for matching and payload rendering.
+// alerts API for matching and payload rendering. Name is the alert
+// resource's ARM name, which for Prometheus alerts is "<rule group>/<alert
+// name>" — the same identity the alert rule catalog uses — while ID is the
+// unique per-instance resource ID (two HA Prometheus replicas of one rule
+// share a Name but have distinct IDs).
 type alertRecord struct {
 	ID         string          `json:"id"`
 	Name       string          `json:"name"`
@@ -139,10 +145,11 @@ type alertProperties struct {
 	Context    json.RawMessage `json:"context"`
 }
 
-// alertEssentials carries the matching and payload fields of an alert's
-// essentials. Field names follow the ARM alert resource.
+// alertEssentials carries the row fields of an alert's essentials. Field
+// names follow the ARM alert resource; the alert rule identity lives on
+// the resource's name (see alertRecord) because essentials.alertRule
+// carries the rule group's resource ID instead.
 type alertEssentials struct {
-	AlertRule                        string     `json:"alertRule"`
 	Severity                         string     `json:"severity"`
 	SignalType                       string     `json:"signalType"`
 	MonitorCondition                 string     `json:"monitorCondition"`
@@ -176,11 +183,14 @@ func (c *compensator) compensate(ctx context.Context, logger logr.Logger, ruleSc
 			return fmt.Errorf("listing suppressed alerts of scope %q: %w", amw.name, err)
 		}
 		for _, alert := range alerts {
-			scope, ok := ruleScopes[strings.ToLower(alert.Properties.Essentials.AlertRule)]
+			// The alert resource's name is the catalog's "<rule
+			// group>/<alert name>" identity; essentials.alertRule carries
+			// the rule group's resource ID instead and never matches.
+			scope, ok := ruleScopes[strings.ToLower(alert.Name)]
 			if !ok {
 				continue
 			}
-			if _, forwarded := c.forwarded[alert.Name]; forwarded {
+			if _, forwarded := c.forwarded[alert.ID]; forwarded {
 				continue
 			}
 			candidates = append(candidates, candidate{alert: alert, scope: scope})
@@ -205,11 +215,11 @@ func (c *compensator) compensate(ctx context.Context, logger logr.Logger, ruleSc
 		}
 		if err := c.producer.send(ctx, event); err != nil {
 			compensationFailures.WithLabelValues(candidate.scope, failureOpSend).Inc()
-			errs = append(errs, fmt.Errorf("forwarding alert %q: %w", candidate.alert.Name, err))
+			errs = append(errs, fmt.Errorf("forwarding alert %q: %w", candidate.alert.ID, err))
 			continue
 		}
-		c.forwarded[candidate.alert.Name] = now
-		compensationSend.WithLabelValues(candidate.scope, candidate.alert.Properties.Essentials.AlertRule).Inc()
+		c.forwarded[candidate.alert.ID] = now
+		compensationSend.WithLabelValues(candidate.scope, candidate.alert.Name).Inc()
 		forwarded++
 	}
 	if len(errs) > 0 {
@@ -262,8 +272,11 @@ func (a alertRecord) commonAlertSchemaEvent() ([]byte, error) {
 		// The Common Alert Schema's alertId is the alert's full ARM
 		// resource ID, not the bare GUID name, so compensated records
 		// group together with normal-path records in Kusto.
-		AlertID:            a.ID,
-		AlertRule:          a.Properties.Essentials.AlertRule,
+		AlertID: a.ID,
+		// The Common Alert Schema's alertRule is "<rule group>/<alert
+		// name>" — the alert resource's name — while the alerts API's
+		// essentials.alertRule carries the rule group's resource ID.
+		AlertRule:          a.Name,
 		Severity:           a.Properties.Essentials.Severity,
 		SignalType:         a.Properties.Essentials.SignalType,
 		MonitorCondition:   a.Properties.Essentials.MonitorCondition,
