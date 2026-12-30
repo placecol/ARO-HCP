@@ -26,9 +26,10 @@ with (docstring = "Staging table for metric alert events ingested from Event Hub
     targetResourceId: string,
     targetResourceType: string,
     alertContext: dynamic,
-    region: string
+    region: string,
+    suppressed: bool
 )
-with (docstring = "Alert events with top-level Common Alert Schema fields extracted")
+with (docstring = "Alert events with top-level Common Alert Schema fields extracted. Suppressed is set on the records the fleet alert suppression controller forwards to compensate for the Event Hub action group a suppression removed; alerts whose actions were suppressed never flow through the normal path, so it is only ever true for compensated records.")
 
 .create-or-alter function
 with (docstring = 'unpack common alert schema events', skipvalidation = "true")
@@ -47,7 +48,8 @@ rawAlertEventsTransform() {
         targetResourceId = tostring(essentials.alertTargetIDs[0]),
         targetResourceType = tostring(essentials.targetResourceType),
         alertContext = raw.data.alertContext,
-        region = tostring(raw.data.alertContext.labels.region)
+        region = tostring(raw.data.alertContext.labels.region),
+        suppressed = tobool(raw.data.customProperties.suppressed)
 }
 
 .alter table alertEvents policy update @'[{"IsEnabled": true, "Source": "rawAlertEvents", "Query": "rawAlertEventsTransform()", "IsTransactional": true, "PropagateIngestionProperties": false}]'

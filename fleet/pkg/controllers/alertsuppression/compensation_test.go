@@ -128,18 +128,24 @@ func TestCompensateForwardsCatalogedAlerts(t *testing.T) {
 	var event struct {
 		SchemaID string `json:"schemaId"`
 		Data     struct {
-			Essentials   commonAlertSchemaEssentials `json:"essentials"`
-			AlertContext json.RawMessage             `json:"alertContext"`
+			Essentials       commonAlertSchemaEssentials `json:"essentials"`
+			AlertContext     json.RawMessage             `json:"alertContext"`
+			CustomProperties map[string]string           `json:"customProperties"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(producer.events[0], &event))
 	require.Equal(t, commonAlertSchemaID, event.SchemaID)
-	require.Equal(t, "11111111-1111-1111-1111-111111111111", event.Data.Essentials.AlertID)
+	// The Common Alert Schema's alertId is the full ARM resource ID, so
+	// compensated records group together with normal-path records.
+	require.Equal(t, "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.AlertsManagement/alerts/11111111-1111-1111-1111-111111111111", event.Data.Essentials.AlertID)
 	require.Equal(t, testAlertRule, event.Data.Essentials.AlertRule)
 	require.Equal(t, "Fired", event.Data.Essentials.MonitorCondition)
 	require.Equal(t, "2026-11-30T11:00:00Z", event.Data.Essentials.FiredDateTime)
 	require.Equal(t, []string{"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test-rg/providers/Microsoft.ContainerService/managedClusters/cluster-one"}, event.Data.Essentials.AlertTargetIDs)
 	require.JSONEq(t, `{"clusterID":"cluster-one"}`, string(event.Data.AlertContext))
+	// The suppressed marker rides in customProperties, the Common Alert
+	// Schema's key/value extension point (real events carry it null).
+	require.Equal(t, map[string]string{"suppressed": "true"}, event.Data.CustomProperties)
 }
 
 func TestCompensateSkipsPullWhenNothingIsCataloged(t *testing.T) {
@@ -226,7 +232,7 @@ func TestCompensateSendIsIndependentPerAlert(t *testing.T) {
 	err := compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now)
 	require.ErrorContains(t, err, "11111111-1111-1111-1111-111111111111")
 	require.Len(t, producer.events, 1, "only the failing alert is not delivered")
-	require.Equal(t, "22222222-2222-2222-2222-222222222222", alertName(t, producer.events[0]))
+	require.Equal(t, "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.AlertsManagement/alerts/22222222-2222-2222-2222-222222222222", alertName(t, producer.events[0]))
 	require.Equal(t, before+1, promtestutil.ToFloat64(sendFailures))
 	require.Len(t, compensation.forwarded, 1, "only the delivered alert is recorded as forwarded")
 

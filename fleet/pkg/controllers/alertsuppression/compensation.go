@@ -63,10 +63,10 @@ const (
 	compensationLookback = 30 * time.Minute
 
 	// commonAlertSchemaID identifies the payload shape pushed to the alert
-	// events Event Hub. The Kusto ingestion mapping (rawAlertEvents)
-	// unpacks raw.data.essentials and raw.data.alertContext, matching the
-	// payload Azure's own Event Hub action group emits.
-	commonAlertSchemaID = "azureMonitorCommonAlertSchemaJSON"
+	// events Event Hub, matching the events Azure's own Event Hub action
+	// group emits. The Kusto ingestion mapping (rawAlertEvents) unpacks
+	// raw.data.essentials and raw.data.alertContext.
+	commonAlertSchemaID = "azureMonitorCommonAlertSchema"
 )
 
 // Failure operations of the compensation pass, the ops label of
@@ -235,8 +235,12 @@ func (c *compensator) prune(now time.Time) {
 
 // commonAlertSchemaEvent renders the alert into the Common Alert Schema
 // payload shape the alert events Event Hub stream (and its Kusto ingestion
-// mapping) expects. Azure's own Event Hub action group is suppressed for
-// this alert, so the controller emits the event itself.
+// mapping) expects — the same shape Azure's own Event Hub action group
+// emits, which is suppressed for this alert. The marker rides in
+// data.customProperties, the schema's key/value extension point (real
+// events carry it null): an alert whose actions were suppressed never
+// flows through the normal path, so a suppressed marker can only ever
+// mean this record came from compensation.
 func (a alertRecord) commonAlertSchemaEvent() ([]byte, error) {
 	var resolved string
 	if t := a.Properties.Essentials.MonitorConditionResolvedDateTime; t != nil {
@@ -249,12 +253,16 @@ func (a alertRecord) commonAlertSchemaEvent() ([]byte, error) {
 			Essentials commonAlertSchemaEssentials `json:"essentials"`
 			// AlertContext is the alert's firing context; the ARM alert
 			// resource calls it "context".
-			AlertContext json.RawMessage `json:"alertContext"`
+			AlertContext     json.RawMessage   `json:"alertContext"`
+			CustomProperties map[string]string `json:"customProperties"`
 		} `json:"data"`
 	}{}
 	event.SchemaID = commonAlertSchemaID
 	event.Data.Essentials = commonAlertSchemaEssentials{
-		AlertID:            a.Name,
+		// The Common Alert Schema's alertId is the alert's full ARM
+		// resource ID, not the bare GUID name, so compensated records
+		// group together with normal-path records in Kusto.
+		AlertID:            a.ID,
 		AlertRule:          a.Properties.Essentials.AlertRule,
 		Severity:           a.Properties.Essentials.Severity,
 		SignalType:         a.Properties.Essentials.SignalType,
@@ -266,12 +274,18 @@ func (a alertRecord) commonAlertSchemaEvent() ([]byte, error) {
 		TargetResourceType: a.Properties.Essentials.TargetResourceType,
 	}
 	event.Data.AlertContext = a.Properties.Context
+	event.Data.CustomProperties = map[string]string{suppressedMarker: "true"}
 
 	return json.Marshal(event)
 }
 
+// suppressedMarker is the customProperties key marking an event as
+// belonging to a suppressed alert.
+const suppressedMarker = "suppressed"
+
 // commonAlertSchemaEssentials carries the Common Alert Schema fields the
-// Kusto alertEvents transform unpacks.
+// Kusto alertEvents transform unpacks; it is a subset of the fields
+// Azure's own Event Hub action group emits.
 type commonAlertSchemaEssentials struct {
 	AlertID            string   `json:"alertId"`
 	AlertRule          string   `json:"alertRule"`
