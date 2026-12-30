@@ -19,6 +19,7 @@
 // Hub namespace is locked down to trusted Azure services, so the
 // controller ingests directly, the pattern the arobit forwarder already
 // established (cluster workload identity, database-scoped permissions).
+//
 // Deployed by the fleet pipeline against the cluster hosting the alert
 // events table (the personal dev cluster where kusto.personalDev.enabled
 // routes the EventHub streams to it, the shared cluster otherwise); the
@@ -39,13 +40,12 @@ param fleetPrincipalId string
 
 var kustoRef = res.kustoRefFromId(kustoResourceId)
 
-module grantAccess '../modules/logs/kusto/grant-access.bicep' = if (kustoResourceId != '') {
+module grantAccess '../modules/fleet/alert-events-access.bicep' = if (kustoResourceId != '') {
   name: 'grantKusto-alertevents-${uniqueString(resourceGroup().name)}'
-  params: {
-    ingestAccessPrincipalIds: [fleetPrincipalId]
-    readAccessPrincipalIds: [fleetPrincipalId]
-    databaseName: databaseName
-    kustoName: kustoRef.name
-  }
   scope: resourceGroup(kustoRef.resourceGroup.subscriptionId, kustoRef.resourceGroup.name)
+  params: {
+    kustoName: kustoRef.name
+    databaseName: databaseName
+    principalId: fleetPrincipalId
+  }
 }
