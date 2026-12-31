@@ -128,7 +128,7 @@ var (
 	compensationSend = promauto.With(legacyregistry.Registerer()).NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "alertsuppression_compensation_send_total",
-			Help: "Suppressed alerts the controller forwarded to the alert events hub, per scope and alert rule.",
+			Help: "Suppressed alerts the controller ingested into the Kusto alert events table, per scope and alert rule.",
 		},
 		[]string{"scope", "alert_rule"},
 	)
