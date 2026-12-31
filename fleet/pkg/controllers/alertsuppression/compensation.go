@@ -46,13 +46,17 @@ import (
 // deliberately excluded: the rendered rules only match firing alerts, so
 // resolution records flow to Kusto (and ICM) through the normal path.
 //
-// De-duplication is against the destination table itself: an alert whose
-// alertId is already recorded there — whether it arrived via the normal
-// Event Hub path (the alert fired before its rule was suppressed) or via
-// an earlier compensation pass — is not ingested again. This is best
-// effort: the lookback below bounds recovery, so alerts that fired more
-// than half an hour before the controller could first ingest them are not
-// recovered.
+// De-duplication has two layers. The in-memory set of recently ingested
+// alert IDs covers the minutes Kusto's queued ingestion takes to
+// materialize a row, during which the table cannot see it yet. The table
+// check itself is the durable layer: an alert whose alertId is already
+// recorded there — whether it arrived via the normal Event Hub path (the
+// alert fired before its rule was suppressed) or via an earlier
+// compensation pass — is not ingested again. This is best effort: the
+// lookback below bounds recovery, so alerts that fired more than half an
+// hour before the controller could first ingest them are not recovered,
+// and an alert queued but not yet landed when the controller restarts may
+// be ingested once more.
 
 const (
 	// compensationLookback bounds the alerts pull window. The normal
@@ -107,14 +111,23 @@ type compensator struct {
 	store    alertEventStore
 	amws     []amwScope
 	lookback time.Duration
+
+	// forwarded holds the alert IDs ingested recently and when, covering
+	// the queued-ingestion latency window during which the table check
+	// cannot see the row yet. Entries age out with the lookback: an entry
+	// recorded at ingest time always outlives its alert's pull-window
+	// eligibility, so nothing is skipped that would still qualify, and
+	// memory is bounded by the last half hour of ingested alerts.
+	forwarded map[string]time.Time
 }
 
 func newCompensator(alerts suppressedAlertQuerier, store alertEventStore, amws []amwScope) *compensator {
 	return &compensator{
-		alerts:   alerts,
-		store:    store,
-		amws:     amws,
-		lookback: compensationLookback,
+		alerts:    alerts,
+		store:     store,
+		amws:      amws,
+		lookback:  compensationLookback,
+		forwarded: make(map[string]time.Time),
 	}
 }
 
@@ -210,14 +223,19 @@ func (c *compensator) compensate(ctx context.Context, logger logr.Logger, ruleSc
 		if _, ok := existing[candidate.alert.ID]; ok {
 			continue
 		}
+		if _, ok := c.forwarded[candidate.alert.ID]; ok {
+			continue
+		}
 		if err := c.store.ingestAlert(ctx, candidate.alert); err != nil {
 			compensationFailures.WithLabelValues(candidate.scope, failureOpSend).Inc()
 			errs = append(errs, fmt.Errorf("ingesting alert %q: %w", candidate.alert.ID, err))
 			continue
 		}
+		c.forwarded[candidate.alert.ID] = now
 		compensationSend.WithLabelValues(candidate.scope, candidate.alert.Name).Inc()
 		ingested++
 	}
+	c.pruneForwarded(now)
 	if len(errs) > 0 {
 		return fmt.Errorf("ingesting suppressed alerts into kusto: %w", errors.Join(errs...))
 	}
@@ -225,6 +243,16 @@ func (c *compensator) compensate(ctx context.Context, logger logr.Logger, ruleSc
 		logger.Info("Ingested suppressed alerts into the kusto alert events table", "count", ingested)
 	}
 	return nil
+}
+
+// pruneForwarded drops the dedup entries that aged past the lookback,
+// bounding memory to the alerts of the last half hour.
+func (c *compensator) pruneForwarded(now time.Time) {
+	for alertID, forwarded := range c.forwarded {
+		if now.Sub(forwarded) >= c.lookback {
+			delete(c.forwarded, alertID)
+		}
+	}
 }
 
 // region returns the alert context's region label, mirroring the Kusto

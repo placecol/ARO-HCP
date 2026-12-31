@@ -54,6 +54,7 @@ type fakeAlertStore struct {
 	queryErr  error
 	ingestErr error
 	failOn    string // alert ID whose ingestion fails; empty fails all
+	lagging   bool   // ingested rows stay invisible to existingAlertIDs
 	queried   []string
 	closed    bool
 }
@@ -76,10 +77,16 @@ func (f *fakeAlertStore) ingestAlert(_ context.Context, alert alertRecord) error
 	if f.ingestErr != nil && (f.failOn == "" || f.failOn == alert.ID) {
 		return f.ingestErr
 	}
-	if f.existing == nil {
-		f.existing = make(map[string]struct{})
+	// When lagging is set the store mimics Kusto's queued ingestion: the
+	// row does not become visible to existingAlertIDs (the materialized
+	// table) until later, so only the controller's in-memory dedup can
+	// prevent re-ingestion.
+	if !f.lagging {
+		if f.existing == nil {
+			f.existing = make(map[string]struct{})
+		}
+		f.existing[alert.ID] = struct{}{}
 	}
-	f.existing[alert.ID] = struct{}{}
 	f.ingested = append(f.ingested, alert)
 	return nil
 }
@@ -204,6 +211,34 @@ func TestCompensateDeduplicatesAgainstKusto(t *testing.T) {
 	// candidate is present and nothing is ingested again, with no
 	// controller-side state involved.
 	require.NoError(t, compensation.compensate(t.Context(), testLogger(t), catalogedRules(testAlertRule, testScope), now.Add(time.Minute)))
+	require.Len(t, store.ingested, 1)
+}
+
+func TestCompensateDeduplicatesAcrossIngestionLatency(t *testing.T) {
+	t.Parallel()
+
+	// Kusto's queued ingestion takes minutes to materialize a row; the
+	// in-memory dedup layer must cover that window, or every pass
+	// re-ingests until the first row lands.
+	now := mustTime(t, testClockTime)
+	querier := &fakeSuppressedAlertQuerier{alerts: []alertRecord{
+		suppressedAlert(t, "11111111-1111-1111-1111-111111111111", testAlertRule, nil),
+	}}
+	store := &fakeAlertStore{lagging: true}
+	compensation := newTestCompensator(querier, store)
+	rules := catalogedRules(testAlertRule, testScope)
+
+	for i := range 5 {
+		require.NoError(t, compensation.compensate(t.Context(), testLogger(t), rules, now.Add(time.Duration(i)*time.Minute)),
+			"pass %d", i)
+	}
+	require.Len(t, store.ingested, 1, "the in-memory layer holds off re-ingestion while the row is in flight")
+
+	// Once the row lands (lag over), the table layer takes over; the
+	// in-memory entry ages out with the lookback without re-ingesting,
+	// because the alert is no longer in the pull window by then.
+	store.lagging = false
+	require.NoError(t, compensation.compensate(t.Context(), testLogger(t), rules, now.Add(6*time.Minute)))
 	require.Len(t, store.ingested, 1)
 }
 
