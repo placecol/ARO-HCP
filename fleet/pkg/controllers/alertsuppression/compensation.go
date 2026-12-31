@@ -139,8 +139,10 @@ func (c *compensator) close() error {
 // alerts API for matching and row rendering. Name is the alert
 // resource's ARM name, which for Prometheus alerts is "<rule group>/<alert
 // name>" — the same identity the alert rule catalog uses — while ID is the
-// unique per-instance resource ID (two HA Prometheus replicas of one rule
-// share a Name but have distinct IDs).
+// alert's canonical (Common Alert Schema) ID
+// /subscriptions/{sub}/providers/Microsoft.AlertsManagement/alerts/{guid},
+// unique per instance (two HA Prometheus replicas of one rule share a Name
+// but have distinct IDs).
 type alertRecord struct {
 	ID         string          `json:"id"`
 	Name       string          `json:"name"`

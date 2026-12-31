@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -197,7 +198,7 @@ func suppressedRecord(alert armalertsmanagement.Alert) (alertRecord, bool) {
 	}
 
 	record := alertRecord{
-		ID:   deref(alert.ID),
+		ID:   canonicalAlertID(deref(alert.ID)),
 		Name: deref(alert.Name),
 		Properties: alertProperties{
 			Essentials: alertEssentials{
@@ -214,6 +215,27 @@ func suppressedRecord(alert armalertsmanagement.Alert) (alertRecord, bool) {
 		},
 	}
 	return record, true
+}
+
+// canonicalAlertID returns the alert ID in the Common Alert Schema's form,
+// /subscriptions/{sub}/providers/Microsoft.AlertsManagement/alerts/{guid},
+// which is what the normal Event Hub path records and what the whole
+// compensation pipeline therefore keys on. The alerts API returns the
+// alert's ARM resource ID scoped to the Azure Monitor Workspace
+// (/subscriptions/{sub}/resourcegroups/.../providers/microsoft.monitor/accounts/...),
+// so the workspace segment is stripped. Anything that does not match the
+// expected shape is returned unchanged.
+func canonicalAlertID(alertResourceID string) string {
+	const marker = "/providers/microsoft.alertsmanagement/alerts/"
+	idx := strings.LastIndex(strings.ToLower(alertResourceID), marker)
+	if idx < 0 {
+		return alertResourceID
+	}
+	segments := strings.Split(alertResourceID, "/")
+	if len(segments) < 3 || !strings.EqualFold(segments[1], "subscriptions") {
+		return alertResourceID
+	}
+	return "/subscriptions/" + segments[2] + alertResourceID[idx:]
 }
 
 func isNotFound(err error) bool {

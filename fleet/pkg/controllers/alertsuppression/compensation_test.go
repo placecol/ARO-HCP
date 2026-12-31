@@ -100,6 +100,12 @@ func alertID(guid string) string {
 	return "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.AlertsManagement/alerts/" + guid
 }
 
+// alertResourceID is the AMW-scoped resource ID the alerts API returns for
+// the same alert (what canonicalAlertID normalizes into alertID).
+func alertResourceID(guid string) string {
+	return "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/hcp-underlay-pers-test/providers/microsoft.monitor/accounts/services-test/providers/Microsoft.AlertsManagement/alerts/" + guid
+}
+
 // suppressedAlert builds an alert record shaped like the real ones: Name
 // is the "<rule group>/<alert name>" identity the catalog matches on, ID
 // is the unique per-instance resource ID.
@@ -158,7 +164,7 @@ func TestCompensateIngestsCatalogedAlerts(t *testing.T) {
 	require.Len(t, store.ingested, 1, "only the alert of a cataloged rule is ingested")
 
 	row := store.ingested[0].alertEventRow()
-	require.Equal(t, alertID("11111111-1111-1111-1111-111111111111"), row.AlertID, "the row's alertId is the full ARM resource ID")
+	require.Equal(t, alertID("11111111-1111-1111-1111-111111111111"), row.AlertID, "the row's alertId is the canonical Common Alert Schema ID")
 	require.Equal(t, forwardRule, row.AlertRule, "the row's alertRule is the <group>/<alert> identity")
 	require.Equal(t, "Fired", row.MonitorCondition)
 	require.Equal(t, "2026-11-30T11:00:00Z", row.FiredDateTime.UTC().Format(time.RFC3339))
@@ -366,6 +372,22 @@ func TestKustoStoreRejectsInvalidIdentifiers(t *testing.T) {
 
 	_, err = newKustoAlertStore("https://kusto.example.com", "https://ingest-kusto.example.com", "MonitoringEvents", "alertEvents; extend x=1", nil)
 	require.ErrorContains(t, err, "not a valid kusto identifier")
+}
+
+func TestCanonicalAlertID(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, alertID("8ec89ee2-438a-6cdf-756d-6830e4f6000a"),
+		canonicalAlertID(alertResourceID("8ec89ee2-438a-6cdf-756d-6830e4f6000a")),
+		"the AMW-scoped resource ID is normalized to the Common Alert Schema form")
+
+	require.Equal(t, alertID("8ec89ee2-438a-6cdf-756d-6830e4f6000a"),
+		canonicalAlertID(alertID("8ec89ee2-438a-6cdf-756d-6830e4f6000a")),
+		"an already canonical ID is unchanged")
+
+	require.Equal(t, "8ec89ee2-438a-6cdf-756d-6830e4f6000a",
+		canonicalAlertID("8ec89ee2-438a-6cdf-756d-6830e4f6000a"),
+		"a bare GUID is returned unchanged")
 }
 
 func TestKustoEscapeString(t *testing.T) {
